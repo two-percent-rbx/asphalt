@@ -113,10 +113,14 @@ fn check_fixture(name: &str) -> f64 {
         let keyframe = dom.get_by_ref(*keyframe).unwrap();
         assert_eq!(keyframe.class, "Keyframe");
 
+        // The expected times are to four places, and the converted are the
+        // frames' exact times.
+        let fps = expected["fps"].as_f64().unwrap();
         let expected_time = expected_key["time"].as_f64().unwrap();
+        let frame_time = (expected_time * fps).round() / fps;
         assert_eq!(
             property(keyframe, "Time"),
-            &Variant::Float32(expected_time as f32)
+            &Variant::Float32(frame_time as f32)
         );
 
         let mut poses = Vec::new();
@@ -268,7 +272,7 @@ fn frame_zero_is_never_converted() {
     // Frames 1, 2 and 3; 2 is kept since 1 to 3 bends.
     assert_eq!(frames, vec![1.0, 2.0, 4.0]);
     let times: Vec<f64> = clip.keys.iter().map(|(time, _)| *time).collect();
-    assert_eq!(times, vec![0.0, 0.0167, 0.0333]);
+    assert_eq!(times, vec![0.0, 1.0 / 60.0, 2.0 / 60.0]);
 }
 
 fn node(name: &str, props: Vec<Property>, children: Vec<Node>) -> Node {

@@ -169,10 +169,9 @@ fn frame_tick(frame: usize, fps: f64) -> i64 {
     (frame as f64 * TICKS_PER_SECOND / fps).round() as i64
 }
 
-/// A keyframe's time in seconds from frame 1, to four places.
+/// A keyframe's time in seconds from frame 1.
 fn key_time(frame: usize, fps: f64) -> f64 {
-    let seconds = (frame_tick(frame, fps) - frame_tick(1, fps)) as f64 / TICKS_PER_SECOND;
-    (seconds * 10_000.0).round() / 10_000.0
+    (frame_tick(frame, fps) - frame_tick(1, fps)) as f64 / TICKS_PER_SECOND
 }
 
 /// Every bone's pose at every frame from frame 1, frame 0 being the rest.
