@@ -103,24 +103,37 @@ fn dot(a: &Quat, b: &Quat) -> f64 {
     (0..4).map(|i| a[i] * b[i]).sum()
 }
 
-/// Blends two rotations along the shorter arc.
-pub fn slerp(a: &Quat, b: &Quat, alpha: f64) -> Quat {
-    let mut cos = dot(a, b);
-    let mut b = *b;
-    if cos < 0.0 {
-        cos = -cos;
-        b = b.map(|x| -x);
-    }
+/// `b`, or its negation, whichever is on `a`'s side (their dot product not
+/// negative).
+pub fn same_side(a: &Quat, b: &Quat) -> Quat {
+    if dot(a, b) < 0.0 { b.map(|x| -x) } else { *b }
+}
 
-    if cos > 0.9995 {
-        return normalize(&[0, 1, 2, 3].map(|i| a[i] + (b[i] - a[i]) * alpha));
+/// The rotation as its axis times its angle. The angle is `2 atan2(|xyz|, w)`,
+/// so a quaternion with `w` below 0 gives an angle past 180 degrees.
+pub fn rotation_vector(q: &Quat) -> Vec3 {
+    let [w, x, y, z] = *q;
+    let sin = (x * x + y * y + z * z).sqrt();
+    if sin < 1e-12 {
+        return [0.0; 3];
     }
+    let scale = 2.0 * sin.atan2(w) / sin;
+    [x * scale, y * scale, z * scale]
+}
 
-    let angle = cos.acos();
-    let sin = angle.sin();
-    let weight_a = ((1.0 - alpha) * angle).sin() / sin;
-    let weight_b = (alpha * angle).sin() / sin;
-    [0, 1, 2, 3].map(|i| a[i] * weight_a + b[i] * weight_b)
+pub fn from_rotation_vector(v: &Vec3) -> Quat {
+    let angle = length(v);
+    if angle < 1e-12 {
+        return [1.0, 0.0, 0.0, 0.0];
+    }
+    let (sin, cos) = (angle / 2.0).sin_cos();
+    let scale = sin / angle;
+    [cos, v[0] * scale, v[1] * scale, v[2] * scale]
+}
+
+/// Blends two quaternions straight, then normalises.
+pub fn nlerp(a: &Quat, b: &Quat, alpha: f64) -> Quat {
+    normalize(&[0, 1, 2, 3].map(|i| a[i] + (b[i] - a[i]) * alpha))
 }
 
 /// The angle in radians of the turn from one rotation to the other.
@@ -155,9 +168,27 @@ mod tests {
         let a = quat_from_mat(&axis_rotation(1, 0.0));
         let b = quat_from_mat(&axis_rotation(1, 90.0));
         assert!((angle_between(&a, &b) - std::f64::consts::FRAC_PI_2).abs() < 1e-12);
+    }
 
-        let half = slerp(&a, &b, 0.5);
+    #[test]
+    fn rotation_vector_round_trip() {
+        let q = quat_from_mat(&mul(&axis_rotation(0, 30.0), &axis_rotation(2, 70.0)));
+        assert!(angle_between(&from_rotation_vector(&rotation_vector(&q)), &q) < 1e-7);
+
+        // A negative w is the same turn the long way round.
+        let negated = q.map(|x| -x);
+        let short = length(&rotation_vector(&q));
+        let long = length(&rotation_vector(&negated));
+        assert!((short + long - 2.0 * std::f64::consts::PI).abs() < 1e-12);
+    }
+
+    #[test]
+    fn halfway_about_one_axis() {
+        let a = quat_from_mat(&axis_rotation(1, 0.0));
+        let b = quat_from_mat(&axis_rotation(1, 90.0));
         let expected = quat_from_mat(&axis_rotation(1, 45.0));
-        assert!(angle_between(&half, &expected) < 1e-7);
+        let vector = rotation_vector(&b).map(|x| x * 0.5);
+        assert!(angle_between(&from_rotation_vector(&vector), &expected) < 1e-7);
+        assert!(angle_between(&nlerp(&a, &b, 0.5), &expected) < 1e-7);
     }
 }

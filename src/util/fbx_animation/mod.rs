@@ -35,9 +35,9 @@ use scene::{Interpolation, Scene, TICKS_PER_SECOND};
 
 /// A blended pose may be this far from the frame it stands in for, in the
 /// units of the bones' translation (studs).
-const TRANSLATION_TOLERANCE: f64 = 0.004;
+const TRANSLATION_TOLERANCE: f64 = 0.0008;
 /// The same for rotation, in radians.
-const ROTATION_TOLERANCE: f64 = 0.006;
+const ROTATION_TOLERANCE: f64 = 0.0015;
 /// The longest clip converted, an hour.
 const MAX_SECONDS: f64 = 3600.0;
 
@@ -119,7 +119,7 @@ fn read_clip(data: &[u8]) -> anyhow::Result<Clip> {
 
 fn clip_from_scene(scene: &Scene) -> anyhow::Result<Clip> {
     let frames = sample(scene)?;
-    let kept = thin(&frames);
+    let kept = keep(&frames);
 
     // Bones are depth first, so each bone's children come after it.
     let mut weights: Vec<Option<f32>> = scene
@@ -231,50 +231,132 @@ fn sample(scene: &Scene) -> anyhow::Result<Vec<Vec<Pose>>> {
         .collect())
 }
 
-/// Whether `middle` is near enough the blend of `from` and `to` at `alpha`.
-fn is_near_blend(from: &Pose, middle: &Pose, to: &Pose, alpha: f64) -> bool {
-    let translation = math::lerp(&from.translation, &to.translation, alpha);
-    if math::length(&math::sub(&translation, &middle.translation)) > TRANSLATION_TOLERANCE {
-        return false;
+/// A pose with its rotation as a quaternion, to blend and measure.
+#[derive(Clone, Copy)]
+struct Turn {
+    translation: Vec3,
+    rotation: Quat,
+}
+
+impl Turn {
+    fn exact(pose: &Pose) -> Self {
+        Self {
+            translation: pose.translation,
+            rotation: math::quat_from_mat(&pose.rotation),
+        }
     }
 
-    let from: Quat = math::quat_from_mat(&from.rotation);
-    let to = math::quat_from_mat(&to.rotation);
-    let blend = math::slerp(&from, &to, alpha);
-    math::angle_between(&blend, &math::quat_from_mat(&middle.rotation)) <= ROTATION_TOLERANCE
+    /// The pose as Roblox reads it back from the float32 CFrame written. The
+    /// quaternion's sign, which decides the way a rotation vector blend turns,
+    /// is the one Roblox finds from those numbers.
+    fn played(pose: &Pose) -> Self {
+        let round = |value: f64| f64::from(value as f32);
+        Self {
+            translation: pose.translation.map(round),
+            rotation: math::quat_from_mat(&pose.rotation.map(|row| row.map(round))),
+        }
+    }
+}
+
+/// How Roblox blends a joint's rotation from one key to the next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Blend {
+    /// Each key's rotation vector, the second key's quaternion put on the
+    /// first's side, lerped. The angle runs up to 360 degrees.
+    RotationVector,
+    /// The quaternions lerped and normalised, which Roblox does instead for a
+    /// sequence that is all Linear, keys every joint in every keyframe or in
+    /// none, and is evenly spaced.
+    Nlerp,
+}
+
+/// Whether every frame between `first` and `last` is near enough what Roblox
+/// plays between those two keys.
+fn is_near_played(
+    exact: &[Vec<Turn>],
+    played: &[Vec<Turn>],
+    first: usize,
+    last: usize,
+    blend: Blend,
+) -> bool {
+    let span = (last - first) as f64;
+    (0..exact[first].len()).all(|bone| {
+        let from = &played[first][bone];
+        let to = &played[last][bone];
+        let to_rotation = math::same_side(&from.rotation, &to.rotation);
+        let vectors = (blend == Blend::RotationVector).then(|| {
+            (
+                math::rotation_vector(&from.rotation),
+                math::rotation_vector(&to_rotation),
+            )
+        });
+
+        (first + 1..last).all(|middle| {
+            let alpha = (middle - first) as f64 / span;
+            let target = &exact[middle][bone];
+
+            let translation = math::lerp(&from.translation, &to.translation, alpha);
+            if math::length(&math::sub(&translation, &target.translation)) > TRANSLATION_TOLERANCE {
+                return false;
+            }
+
+            let rotation = match vectors {
+                Some((from, to)) => math::from_rotation_vector(&math::lerp(&from, &to, alpha)),
+                None => math::nlerp(&from.rotation, &to_rotation, alpha),
+            };
+            math::angle_between(&rotation, &target.rotation) <= ROTATION_TOLERANCE
+        })
+    })
 }
 
 /// The frames to keep: the first and last, and the fewest between them such
-/// that every dropped frame is near the blend of the kept ones either side.
-fn thin(frames: &[Vec<Pose>]) -> Vec<usize> {
-    let count = frames.len();
+/// that every dropped frame is near what Roblox plays between the kept ones
+/// either side, by the rotation vector blend.
+fn thin(exact: &[Vec<Turn>], played: &[Vec<Turn>]) -> Vec<usize> {
+    let count = exact.len();
     let mut kept = vec![0];
     let mut first = 0;
 
     while first + 1 < count {
         let mut last = first + 2;
-        while last < count {
-            let span = (last - first) as f64;
-            let is_near = (first + 1..last).all(|middle| {
-                let alpha = (middle - first) as f64 / span;
-                (0..frames[first].len()).all(|bone| {
-                    is_near_blend(
-                        &frames[first][bone],
-                        &frames[middle][bone],
-                        &frames[last][bone],
-                        alpha,
-                    )
-                })
-            });
-            if !is_near {
-                break;
-            }
+        while last < count && is_near_played(exact, played, first, last, Blend::RotationVector) {
             last += 1;
         }
         first = last - 1;
         kept.push(first);
     }
 
+    kept
+}
+
+fn is_evenly_spaced(kept: &[usize]) -> bool {
+    kept.windows(2)
+        .all(|pair| pair[1] - pair[0] == kept[1] - kept[0])
+}
+
+/// The frames to keep, thinned against how Roblox plays them. The output is
+/// all Linear and keys every joint in every keyframe or in none, so when the
+/// kept frames are evenly spaced Roblox may blend them by nlerp instead. How
+/// near even float32 times have to be for that isn't known, so evenly spaced
+/// frames must hold by both blends, or every frame is kept.
+fn keep(frames: &[Vec<Pose>]) -> Vec<usize> {
+    let exact: Vec<Vec<Turn>> = frames
+        .iter()
+        .map(|poses| poses.iter().map(Turn::exact).collect())
+        .collect();
+    let played: Vec<Vec<Turn>> = frames
+        .iter()
+        .map(|poses| poses.iter().map(Turn::played).collect())
+        .collect();
+
+    let kept = thin(&exact, &played);
+    let is_near_by_nlerp = || {
+        kept.windows(2)
+            .all(|pair| is_near_played(&exact, &played, pair[0], pair[1], Blend::Nlerp))
+    };
+    if is_evenly_spaced(&kept) && !is_near_by_nlerp() {
+        return (0..frames.len()).collect();
+    }
     kept
 }
 
