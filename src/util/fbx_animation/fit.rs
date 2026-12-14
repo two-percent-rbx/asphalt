@@ -15,6 +15,7 @@ use super::{
     Pose,
     math::{self, Quat, Vec3},
 };
+use std::collections::BTreeMap;
 
 /// A played pose may be this far from the sample it stands for, in the units
 /// of the bones' translation (studs).
@@ -26,7 +27,7 @@ pub const ROTATION_TOLERANCE: f64 = 0.0001;
 struct Tolerance {
     translation: f64,
     rotation: f64,
-    /// Whether the segment must also be near halfway between samples.
+    /// Whether the segment must also be near between samples.
     is_between_checked: bool,
 }
 
@@ -174,13 +175,17 @@ impl Turn {
 }
 
 /// One joint's samples, exact and as Roblox reads them back once written,
-/// and halfway between each two along the shortest turn, which is where
-/// Roblox's blends between two keys a sample apart all play at their middle.
+/// and a quarter, half and three quarters of the way between each two by
+/// nlerp, as the fast path plays two keys a sample apart, and within float
+/// noise of the normal path.
 pub struct Samples {
     exact: Vec<Turn>,
     played: Vec<Turn>,
-    between: Vec<Turn>,
+    between: Vec<[Turn; 3]>,
 }
+
+/// Where between two samples `Samples::between` is.
+const BETWEEN: [f64; 3] = [0.25, 0.5, 0.75];
 
 impl Samples {
     pub fn new<'a>(poses: impl Iterator<Item = &'a Pose>) -> Self {
@@ -189,13 +194,15 @@ impl Samples {
             .unzip();
         let between = exact
             .windows(2)
-            .map(|pair| Turn {
-                translation: math::lerp(&pair[0].translation, &pair[1].translation, 0.5),
-                rotation: math::nlerp(
-                    &pair[0].rotation,
-                    &math::same_side(&pair[0].rotation, &pair[1].rotation),
-                    0.5,
-                ),
+            .map(|pair| {
+                BETWEEN.map(|alpha| Turn {
+                    translation: math::lerp(&pair[0].translation, &pair[1].translation, alpha),
+                    rotation: math::nlerp(
+                        &pair[0].rotation,
+                        &math::same_side(&pair[0].rotation, &pair[1].rotation),
+                        alpha,
+                    ),
+                })
             })
             .collect();
         Self {
@@ -277,10 +284,13 @@ fn is_near(samples: &Samples, segment: &Try) -> bool {
         segment.at(alpha).is_near(&samples.exact[middle], tolerance)
     };
     let is_near_between = |middle: usize| {
-        let alpha = easing.ease((middle - first) as f64 / span + 0.5 / span);
-        segment
-            .at(alpha)
-            .is_near(&samples.between[middle], tolerance)
+        BETWEEN
+            .iter()
+            .zip(&samples.between[middle])
+            .all(|(offset, target)| {
+                let alpha = easing.ease((middle - first) as f64 / span + offset / span);
+                segment.at(alpha).is_near(target, tolerance)
+            })
     };
     let center = (first + last) / 2;
     (center == first || is_near_at(center))
@@ -288,22 +298,45 @@ fn is_near(samples: &Samples, segment: &Try) -> bool {
         && (!tolerance.is_between_checked || (first..last).all(is_near_between))
 }
 
+/// Whether two easings of the segment from `first` to `last` play alike,
+/// within float noise, halfway between each two samples.
+fn is_alike_between(samples: &Samples, first: usize, last: usize, a: Easing, b: Easing) -> bool {
+    let segment = Segment::new(
+        &samples.played[first],
+        &samples.played[last],
+        Blend::RotationVector,
+    );
+    let span = (last - first) as f64;
+    (first..last).all(|middle| {
+        let alpha = (middle - first) as f64 / span + 0.5 / span;
+        segment
+            .at(a.ease(alpha))
+            .is_near(&segment.at(b.ease(alpha)), NOISE)
+    })
+}
+
 /// The easings that take keys at `first` and `last` within `tolerance` of
-/// every sample between them, on Roblox's normal path.
+/// every sample between them, on Roblox's normal path. Of several, only the
+/// ones that play like the first between samples are kept: a still joint can
+/// take any, but over two samples Cubic InOut meets Linear at the middle one
+/// and only Linear is taken.
 fn fitting(samples: &Samples, first: usize, last: usize, tolerance: Tolerance) -> Easings {
-    SHAPES
-        .into_iter()
-        .filter(|&easing| {
-            let segment = Try {
-                first,
-                last,
-                easing,
-                blend: Blend::RotationVector,
-                tolerance,
-            };
-            is_near(samples, &segment)
-        })
-        .fold(Easings::NONE, |easings, shape| {
+    let mut shapes = SHAPES.into_iter().filter(|&easing| {
+        let segment = Try {
+            first,
+            last,
+            easing,
+            blend: Blend::RotationVector,
+            tolerance,
+        };
+        is_near(samples, &segment)
+    });
+    let Some(preferred) = shapes.next() else {
+        return Easings::NONE;
+    };
+    shapes
+        .filter(|&shape| is_alike_between(samples, first, last, preferred, shape))
+        .fold(Easings::like(preferred), |easings, shape| {
             easings.union(Easings::like(shape))
         })
 }
@@ -322,41 +355,133 @@ fn ends(
 }
 
 /// How many of the farthest exact ends are weighed against each other.
-const LOOKAHEAD: usize = 8;
+const LOOKAHEAD: usize = 64;
 
 /// A joint's key: the sample it's at, and the easings it can take.
 pub type Key = (usize, Easings);
 
+/// The shape a key that can take `easings` plays with.
+fn preferred(easings: Easings) -> Easing {
+    SHAPES
+        .into_iter()
+        .find(|&shape| easings.contains(shape))
+        .unwrap_or(Easing::Linear)
+}
+
+/// How far the segment plays from the samples between its keys at worst, as
+/// a share of float noise.
+fn noise_error(samples: &Samples, first: usize, last: usize, easings: Easings) -> f64 {
+    let easing = preferred(easings);
+    let segment = Segment::new(
+        &samples.played[first],
+        &samples.played[last],
+        Blend::RotationVector,
+    );
+    let span = (last - first) as f64;
+    (first + 1..last)
+        .map(|middle| {
+            let played = segment.at(easing.ease((middle - first) as f64 / span));
+            let target = &samples.exact[middle];
+            let distance = math::length(&math::sub(&played.translation, &target.translation));
+            let angle = math::angle_between(&played.rotation, &target.rotation);
+            (distance / NOISE.translation).max(angle / NOISE.rotation)
+        })
+        .fold(0.0, f64::max)
+}
+
+/// Whether a joint moves, between two samples, far more than float noise.
+fn is_moving(samples: &Samples, first: usize, last: usize) -> bool {
+    let (from, to) = (&samples.exact[first], &samples.exact[last]);
+    math::length(&math::sub(&from.translation, &to.translation)) > 1000.0 * NOISE.translation
+        || math::angle_between(&from.rotation, &to.rotation) > 1000.0 * NOISE.rotation
+}
+
 /// A joint's keys on Roblox's normal path. From each key the next is one that
-/// some easing reaches within float noise: of the farthest few, the one the
-/// segment after it reaches farthest from. A joint still before a key, which
-/// eases out of it slowly, fits a sample or two past it within float noise,
-/// and the segment after doesn't. Failing that, the farthest within the
-/// tolerance, and failing that, the next sample.
-fn fit_joint(samples: &Samples) -> Vec<Key> {
+/// some easing reaches within float noise. Of those, it's the one the segment
+/// after it reaches farthest from, then the one whose two segments play
+/// nearest the samples. A joint still before a key, which eases out of it
+/// slowly, fits a sample or two past it within float noise, and the segment
+/// after doesn't; a joint that hardly moves fits past its key too, but less
+/// near. Of ends alike so far, the one where `shared` has the most other
+/// joints keyed is taken first. A joint that hardly moves up to the end
+/// taken stops instead at the first sample where other joints have keys, if
+/// it can, so it keys where the rest do.
+///
+/// Failing that, a joint that has moved along a segment within float noise
+/// was baked from keys, and its next key is the next sample. Any other takes
+/// the farthest end within the tolerance, and failing that, the next sample.
+fn fit_joint(samples: &Samples, shared: &BTreeMap<usize, usize>) -> (Vec<Key>, bool) {
     let count = samples.exact.len();
-    let reach = |last: usize| {
+    let score = |first: usize, (last, easings): Key| -> (usize, usize, f64) {
+        let is_shared = shared.get(&last).copied().unwrap_or(0);
+        let error = noise_error(samples, first, last, easings);
         if last + 1 == count {
-            return count;
+            return (count, is_shared, -error);
         }
-        ends(samples, last, NOISE).next().map_or(last, |end| end.0)
+        match ends(samples, last, NOISE).next() {
+            Some((reach, after)) => (
+                reach,
+                is_shared,
+                -error - noise_error(samples, last, reach, after),
+            ),
+            None => (last, is_shared, -error),
+        }
     };
 
     let mut keys = Vec::new();
     let mut first = 0;
+    let mut is_baked = false;
     while first + 1 < count {
-        let exact: Vec<Key> = ends(samples, first, NOISE).take(LOOKAHEAD).collect();
+        let exact = ends(samples, first, NOISE)
+            .take(LOOKAHEAD)
+            .map(|end| (end, score(first, end)))
+            .max_by(|(_, a), (_, b)| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.total_cmp(&b.2)))
+            .map(|(end, _)| end)
+            .map(|end| {
+                if is_moving(samples, first, end.0) {
+                    return end;
+                }
+                shared
+                    .range(first + 1..end.0)
+                    .filter(|(_, count)| **count > 0)
+                    .find_map(|(&last, _)| {
+                        let easings = if last == first + 1 {
+                            Easings::like(Easing::Linear)
+                        } else {
+                            fitting(samples, first, last, NOISE)
+                        };
+                        (easings != Easings::NONE).then_some((last, easings))
+                    })
+                    .unwrap_or(end)
+            });
+        if let Some((last, _)) = exact {
+            is_baked |= is_moving(samples, first, last);
+        }
+        let step = (first + 1, Easings::like(Easing::Linear));
         let next = exact
-            .into_iter()
-            .max_by_key(|&(last, _)| (reach(last), last))
-            .or_else(|| ends(samples, first, TOLERANCE).next())
-            .unwrap_or((first + 1, Easings::like(Easing::Linear)));
+            .or_else(|| {
+                if is_baked {
+                    return Some(step);
+                }
+                ends(samples, first, TOLERANCE).next()
+            })
+            .unwrap_or(step);
         keys.push((first, next.1));
         first = next.0;
     }
     // The last key's easing shapes nothing.
     keys.push((count - 1, Easings::ALL));
-    keys
+    (keys, is_baked)
+}
+
+/// Whether a joint stays within float noise of where it starts.
+fn is_still(samples: &Samples) -> bool {
+    (1..samples.exact.len()).all(|last| {
+        !is_moving(samples, 0, last) && {
+            let (from, to) = (&samples.exact[0], &samples.exact[last]);
+            Turn::is_near(from, to, NOISE)
+        }
+    })
 }
 
 /// The widest even spacing, in samples, at which Linear keys on every joint
@@ -393,15 +518,70 @@ pub struct Fitted {
 
 /// Fits keys to `count` samples of each joint, on whichever of Roblox's two
 /// paths needs fewer poses, the normal path on a tie, as it keeps easings.
+/// The fast path is also taken when no joint was baked from keys on the
+/// normal path and its keys don't play like nlerp between samples: a sequence
+/// baked from the fast path keyed at every frame.
 pub fn fit(joints: &[Samples], count: usize) -> Fitted {
-    let normal: Vec<Vec<Key>> = joints.iter().map(fit_joint).collect();
+    // Fitted twice: the second time, each joint prefers the samples where the
+    // first put the keys of other joints that move.
+    let alone = BTreeMap::new();
+    let first_keys: Vec<Vec<Key>> = joints
+        .iter()
+        .map(|samples| fit_joint(samples, &alone).0)
+        .collect();
+    // A key counts where the joint moves into it or out of it.
+    let moving_keys = |samples: &Samples, keys: &[Key]| -> Vec<usize> {
+        (0..keys.len())
+            .filter(|&index| {
+                let into = index > 0 && is_moving(samples, keys[index - 1].0, keys[index].0);
+                let out =
+                    index + 1 < keys.len() && is_moving(samples, keys[index].0, keys[index + 1].0);
+                into || out
+            })
+            .map(|index| keys[index].0)
+            .collect()
+    };
+    let own_keys: Vec<Vec<usize>> = joints
+        .iter()
+        .zip(&first_keys)
+        .map(|(samples, keys)| moving_keys(samples, keys))
+        .collect();
+    let mut keyed: BTreeMap<usize, usize> = BTreeMap::new();
+    for &sample in own_keys.iter().flatten() {
+        *keyed.entry(sample).or_default() += 1;
+    }
+    let (normal, is_baked): (Vec<Vec<Key>>, Vec<bool>) = joints
+        .iter()
+        .zip(&own_keys)
+        .map(|(samples, own)| {
+            let mut shared = keyed.clone();
+            for sample in own {
+                *shared.get_mut(sample).unwrap() -= 1;
+            }
+            fit_joint(samples, &shared)
+        })
+        .unzip();
 
     let step = fast_path_step(joints, count);
     let fast: Vec<Key> = (0..count)
         .step_by(step)
         .map(|sample| (sample, Easings::of(Easing::Linear)))
         .collect();
-    if fast.len() * joints.len() < normal.iter().map(Vec::len).sum() {
+    let is_fast_needed = !is_baked.contains(&true)
+        && !joints.iter().all(is_still)
+        && !joints.iter().zip(&normal).all(|(samples, keys)| {
+            keys.windows(2).all(|pair| {
+                let segment = Try {
+                    first: pair[0].0,
+                    last: pair[1].0,
+                    easing: preferred(pair[0].1),
+                    blend: Blend::RotationVector,
+                    tolerance: TOLERANCE,
+                };
+                is_near(samples, &segment)
+            })
+        });
+    if fast.len() * joints.len() < normal.iter().map(Vec::len).sum() || is_fast_needed {
         return Fitted {
             joints: vec![fast; joints.len()],
             is_fast_path: true,
@@ -417,9 +597,9 @@ pub fn fit(joints: &[Samples], count: usize) -> Fitted {
 /// only gets it. One that can take several, such as a still joint's, gets the
 /// one the other keys at its sample have, else the style they have (a Linear
 /// segment's direction can't be seen), else the same through the whole clip,
-/// else the direction they have, as a clip baked from a KeyframeSequence most
-/// often eases a keyframe's poses alike. With nothing to go on, a still
-/// joint's segment is Cubic InOut and a Linear one has direction In.
+/// else the direction the others at its sample have, as a clip baked from a
+/// KeyframeSequence most often eases a keyframe's poses alike. With nothing to go on, a still joint's segment is Cubic InOut and a
+/// Linear one has direction In.
 ///
 /// `fitted` is the fitted joints, with `samples` theirs in the same order, and
 /// `held` the keys of joints held at rest. When the picks happen to qualify
@@ -479,7 +659,7 @@ pub fn pick_easings(
         }
     }
 
-    let mut at_sample: std::collections::BTreeMap<usize, Votes> = Default::default();
+    let mut at_sample: BTreeMap<usize, Votes> = BTreeMap::new();
     let mut in_clip = Votes::default();
     for &(sample, easings) in keys.iter().copied().flatten() {
         if easings != Easings::ALL {
@@ -510,7 +690,6 @@ pub fn pick_easings(
                     in_clip.easing[index],
                     in_clip.style[index],
                     here.direction[index],
-                    in_clip.direction[index],
                 )
             })
             .unwrap()
