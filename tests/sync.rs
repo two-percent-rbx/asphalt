@@ -379,3 +379,112 @@ fn brace_glob_sync_does_not_wipe_lockfile() {
         .child("asphalt.lock.toml")
         .assert(toml_eq(expected.into()));
 }
+
+#[test]
+fn fbx_animation_converts_to_keyframe_sequence() {
+    let project = Project::new();
+    project.write_config(toml! {
+        [creator]
+        type = "user"
+        id = 12345
+
+        [inputs.assets]
+        path = "input/**/*"
+        output_path = "output"
+        fbx_animations = "input/animations/**/*.fbx"
+    });
+    let source = project.add_file_at("input/animations/prime.fbx", "fbx/prime.fbx");
+
+    project.run().args(["sync", "debug"]).assert().success();
+
+    let output = project.dir.child(".asphalt-debug/animations/prime.fbx");
+    let dom = rbx_binary::from_reader(fs::read(&output).unwrap().as_slice()).unwrap();
+    let sequence = dom.get_by_ref(dom.root().children()[0]).unwrap();
+    assert_eq!(sequence.class, "KeyframeSequence");
+    assert_eq!(sequence.name, "prime");
+
+    project
+        .run()
+        .args(["sync", "--api-key", "test"])
+        .assert()
+        .success();
+
+    let lockfile: toml::Table =
+        toml::from_str(&fs::read_to_string(project.dir.child("asphalt.lock.toml")).unwrap())
+            .unwrap();
+    let assets = lockfile["inputs"]["assets"].as_table().unwrap();
+    assert_eq!(assets.len(), 1);
+    assert!(
+        assets.contains_key(&hash(&output)),
+        "The lockfile keys the converted KeyframeSequence"
+    );
+    assert!(!assets.contains_key(&hash(&source)));
+
+    project
+        .dir
+        .child("output/assets.luau")
+        .assert(contains("animations/prime.fbx"));
+}
+
+#[test]
+fn fbx_animation_converts_the_same_every_run() {
+    let project = Project::new();
+    project.write_config(toml! {
+        [creator]
+        type = "user"
+        id = 12345
+
+        [inputs.assets]
+        path = "input/**/*"
+        output_path = "output"
+        fbx_animations = "input/**/*.fbx"
+    });
+    project.add_file_at("input/prime.fbx", "fbx/prime.fbx");
+
+    project.run().args(["sync", "debug"]).assert().success();
+    let first = fs::read(project.dir.child(".asphalt-debug/prime.fbx")).unwrap();
+
+    project.run().args(["sync", "debug"]).assert().success();
+    let second = fs::read(project.dir.child(".asphalt-debug/prime.fbx")).unwrap();
+
+    assert!(first == second, "Two runs converted the FBX differently");
+}
+
+#[test]
+fn fbx_outside_fbx_animations_is_a_model() {
+    let project = Project::new();
+    project.write_config(toml! {
+        [creator]
+        type = "user"
+        id = 12345
+
+        [inputs.assets]
+        path = "input/**/*"
+        output_path = "output"
+        fbx_animations = "input/animations/**/*.fbx"
+    });
+    let source = project.add_file_at("input/models/prime.fbx", "fbx/prime.fbx");
+
+    project.run().args(["sync", "debug"]).assert().success();
+
+    project
+        .dir
+        .child(".asphalt-debug/models/prime.fbx")
+        .assert(predicate::path::eq_file(source.path()));
+
+    project
+        .run()
+        .args(["sync", "--api-key", "test"])
+        .assert()
+        .success();
+
+    let lockfile: toml::Table =
+        toml::from_str(&fs::read_to_string(project.dir.child("asphalt.lock.toml")).unwrap())
+            .unwrap();
+    assert!(
+        lockfile["inputs"]["assets"]
+            .as_table()
+            .unwrap()
+            .contains_key(&hash(&source))
+    );
+}
