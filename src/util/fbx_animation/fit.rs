@@ -595,11 +595,11 @@ pub fn fit(joints: &[Samples], count: usize) -> Fitted {
 
 /// Picks each key's easing from the ones it can take. A key that can take one
 /// only gets it. One that can take several, such as a still joint's, gets the
-/// one the other keys at its sample have, else the style they have (a Linear
-/// segment's direction can't be seen), else the same through the whole clip,
-/// else the direction the others at its sample have, as a clip baked from a
-/// KeyframeSequence most often eases a keyframe's poses alike. With nothing to go on, a still joint's segment is Cubic InOut and a
-/// Linear one has direction In.
+/// style most of the other keys at its sample have, then the easing, else the
+/// same through the whole clip, as a clip baked from a KeyframeSequence most
+/// often eases a keyframe's poses alike. A Linear segment's direction can't
+/// be seen. With nothing to go on, a still joint's segment is Cubic InOut and
+/// a Linear one has direction In.
 ///
 /// `fitted` is the fitted joints, with `samples` theirs in the same order, and
 /// `held` the keys of joints held at rest. When the picks happen to qualify
@@ -623,13 +623,11 @@ pub fn pick_easings(
             .collect();
     }
 
-    /// How many keys can take only that easing, how many only its style, and
-    /// how many only its direction.
+    /// How many keys can take only that easing, and how many only its style.
     #[derive(Default, Clone, Copy)]
     struct Votes {
         easing: [usize; 6],
         style: [usize; 6],
-        direction: [usize; 6],
     }
 
     impl Votes {
@@ -644,16 +642,12 @@ pub fn pick_easings(
                     .all(|&easing| part(easing) == part(possible[0]))
             };
             let style = |easing: Easing| easing.style_and_direction().0;
-            let direction = |easing: Easing| easing.style_and_direction().1;
             for easing in EASINGS {
                 if possible.len() == 1 && possible[0] == easing {
                     self.easing[easing.index()] += 1;
                 }
                 if all_alike(style) && style(possible[0]) == style(easing) {
                     self.style[easing.index()] += 1;
-                }
-                if all_alike(direction) && direction(possible[0]) == direction(easing) {
-                    self.direction[easing.index()] += 1;
                 }
             }
         }
@@ -685,11 +679,10 @@ pub fn pick_easings(
             .max_by_key(|&easing| {
                 let index = easing.index();
                 (
-                    here.easing[index],
                     here.style[index],
-                    in_clip.easing[index],
+                    here.easing[index],
                     in_clip.style[index],
-                    here.direction[index],
+                    in_clip.easing[index],
                 )
             })
             .unwrap()

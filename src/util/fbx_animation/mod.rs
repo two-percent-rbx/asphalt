@@ -8,9 +8,13 @@
 //! exported, so a file has to be exported on frame 0 with the skeleton at rest.
 //! Frame 0 is never converted: the clip is frames 1 and on, up to the last key.
 //!
-//! A bone with no animation curves isn't animated. It's left out, unless an
-//! animated bone below it needs it in the chain, where it's an identity pose of
-//! weight 0 so that a lower-priority animation shows through.
+//! Each animated bone's keys are fitted on their own to its pose at every
+//! frame (see `fit`), and a keyframe is written at each frame some bone has a
+//! key on, `Time` the nearest float32 to its time from frame 1. A bone is
+//! posed only in its own keyframes. A bone with no animation curves isn't
+//! animated. Where an animated bone below a bone needs it in the chain, the
+//! bone is an identity pose of weight 0, which Roblox skips, so that a
+//! lower-priority animation shows through.
 //!
 //! The clip's settings are read from custom properties on a root bone or the
 //! node above it (Blender's armature object):
@@ -18,6 +22,9 @@
 //! - `roblox_looped`: a bool, false when missing
 //! - `roblox_priority`: an `AnimationPriority` name such as `"Action2"`, or its
 //!   value, `Action` when missing
+//! - `roblox_held`: bone names, comma-separated, none when missing. Each is an
+//!   identity pose of weight 1 in every keyframe, whatever its curves, so it
+//!   holds at rest over lower-priority animations.
 
 use anyhow::{Context, bail};
 use log::warn;
