@@ -132,7 +132,8 @@ async fn process_entry(
         });
 
     let mut asset = if is_fbx_animation {
-        Asset::new_fbx_animation(rel_path.clone(), data.into())
+        let rel_path = rel_path.clone();
+        tokio::task::spawn_blocking(move || Asset::new_fbx_animation(rel_path, data.into())).await?
     } else {
         Asset::new(rel_path.clone(), data.into())
     }

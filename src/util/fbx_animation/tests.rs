@@ -1,6 +1,7 @@
 use super::*;
 use rbx_dom_weak::{Instance, types::Variant, ustr};
-use scene::{Bone, Channel, Curve};
+use reader::{Node, Property};
+use scene::{Axis, Bone, Channel, Curve};
 use serde_json::Value;
 use std::{fs, path::Path};
 
@@ -67,17 +68,31 @@ fn collect_poses(
     }
 }
 
-#[test]
-fn prime_matches_expected_poses() {
-    let bytes = fbx_to_keyframe_sequence(&fixture("prime.fbx"), "prime").unwrap();
-    let expected: Value = serde_json::from_slice(&fixture("prime.expected.json")).unwrap();
-
-    let dom = rbx_binary::from_reader(bytes.as_slice()).unwrap();
+/// The one KeyframeSequence in a converted `.rbxm`.
+fn decode(bytes: &[u8]) -> (WeakDom, rbx_dom_weak::types::Ref) {
+    let dom = rbx_binary::from_reader(bytes).unwrap();
     let roots = dom.root().children();
     assert_eq!(roots.len(), 1);
-    let sequence = dom.get_by_ref(roots[0]).unwrap();
-    assert_eq!(sequence.class, "KeyframeSequence");
-    assert_eq!(sequence.name, "prime");
+    let sequence = roots[0];
+    assert_eq!(dom.get_by_ref(sequence).unwrap().class, "KeyframeSequence");
+    (dom, sequence)
+}
+
+/// Converts `<name>.fbx` and checks it against `<name>.expected.json`: the
+/// keys' times exactly, the pose tree's names, parents and weights, and every
+/// pose within `POSE_TOLERANCE`. Returns the worst pose difference.
+fn check_fixture(name: &str) -> f64 {
+    let bytes = fbx_to_keyframe_sequence(&fixture(&format!("{name}.fbx")), name).unwrap();
+    let expected: Value =
+        serde_json::from_slice(&fixture(&format!("{name}.expected.json"))).unwrap();
+
+    let (dom, sequence) = decode(&bytes);
+    let sequence = dom.get_by_ref(sequence).unwrap();
+    assert_eq!(sequence.name, name);
+    // No fixture carries roblox_looped or roblox_priority, so each gets the
+    // defaults. The expected JSON's own is_looped and priority come from
+    // omni-forge's lib/clips, which the converter doesn't read (Prime's is
+    // Action3), so they aren't compared.
     assert_eq!(property(sequence, "Loop"), &Variant::Bool(false));
     assert_eq!(
         property(sequence, "Priority"),
@@ -143,7 +158,23 @@ fn prime_matches_expected_poses() {
         }
     }
 
+    worst
+}
+
+#[test]
+fn prime_matches_expected_poses() {
+    let worst = check_fixture("prime");
     println!("Worst pose difference: {worst:e}");
+}
+
+#[test]
+fn held_matches_expected_poses() {
+    check_fixture("held");
+}
+
+#[test]
+fn partial_axis_matches_expected_poses() {
+    check_fixture("partial_axis");
 }
 
 #[test]
@@ -188,11 +219,15 @@ fn bone(name: &str, parent: Option<usize>, children: Vec<usize>, x: Option<Curve
         children,
         translation: Channel {
             value: [0.0; 3],
-            curves: [x, None, None],
+            axes: [
+                x.map_or(Axis::Held(0.0), Axis::Curve),
+                Axis::Held(0.0),
+                Axis::Held(0.0),
+            ],
         },
         rotation: Channel {
             value: [0.0; 3],
-            curves: [None, None, None],
+            axes: [Axis::Held(0.0), Axis::Held(0.0), Axis::Held(0.0)],
         },
         rotation_order: [0, 1, 2],
         pre_post: None,
@@ -234,4 +269,199 @@ fn frame_zero_is_never_converted() {
     assert_eq!(frames, vec![1.0, 2.0, 4.0]);
     let times: Vec<f64> = clip.keys.iter().map(|(time, _)| *time).collect();
     assert_eq!(times, vec![0.0, 0.0167, 0.0333]);
+}
+
+fn node(name: &str, props: Vec<Property>, children: Vec<Node>) -> Node {
+    Node {
+        name: name.to_string(),
+        props,
+        children,
+    }
+}
+
+fn string(value: &str) -> Property {
+    Property::String(value.as_bytes().to_vec())
+}
+
+/// A `Properties70` holding one custom property, or none.
+fn custom_property(property: Option<(&str, &str, Property)>) -> Node {
+    let children = property
+        .into_iter()
+        .map(|(name, ty, value)| {
+            node(
+                "P",
+                vec![string(name), string(ty), string(""), string("A+U"), value],
+                Vec::new(),
+            )
+        })
+        .collect();
+    node("Properties70", Vec::new(), children)
+}
+
+/// An FBX's nodes: an armature `Null` holding one `LimbNode`, which moves
+/// along X from frame 0 to 1, with a custom property on each.
+fn settings_fbx(
+    on_armature: Option<(&str, &str, Property)>,
+    on_bone: Option<(&str, &str, Property)>,
+) -> Vec<Node> {
+    let ticks_per_frame = (TICKS_PER_SECOND / 60.0) as i64;
+    let connection = |props: Vec<Property>| node("C", props, Vec::new());
+
+    vec![
+        node(
+            "GlobalSettings",
+            Vec::new(),
+            vec![custom_property(Some((
+                "TimeMode",
+                "enum",
+                Property::I32(3),
+            )))],
+        ),
+        node(
+            "Objects",
+            Vec::new(),
+            vec![
+                node(
+                    "Model",
+                    vec![
+                        Property::I64(1),
+                        string("Armature\0\x01Model"),
+                        string("Null"),
+                    ],
+                    vec![custom_property(on_armature)],
+                ),
+                node(
+                    "Model",
+                    vec![
+                        Property::I64(2),
+                        string("Bone\0\x01Model"),
+                        string("LimbNode"),
+                    ],
+                    vec![custom_property(on_bone)],
+                ),
+                node(
+                    "AnimationCurveNode",
+                    vec![Property::I64(3), string("T\0\x01AnimCurveNode"), string("")],
+                    Vec::new(),
+                ),
+                node(
+                    "AnimationCurve",
+                    vec![Property::I64(4), string("\0\x01AnimCurve"), string("")],
+                    vec![
+                        node(
+                            "KeyTime",
+                            vec![Property::I64Array(vec![0, ticks_per_frame])],
+                            Vec::new(),
+                        ),
+                        node(
+                            "KeyValueFloat",
+                            vec![Property::F32Array(vec![0.0, 1.0])],
+                            Vec::new(),
+                        ),
+                    ],
+                ),
+            ],
+        ),
+        node(
+            "Connections",
+            Vec::new(),
+            vec![
+                connection(vec![string("OO"), Property::I64(1), Property::I64(0)]),
+                connection(vec![string("OO"), Property::I64(2), Property::I64(1)]),
+                connection(vec![
+                    string("OP"),
+                    Property::I64(3),
+                    Property::I64(2),
+                    string("Lcl Translation"),
+                ]),
+                connection(vec![
+                    string("OP"),
+                    Property::I64(4),
+                    Property::I64(3),
+                    string("d|X"),
+                ]),
+            ],
+        ),
+    ]
+}
+
+/// Converts the nodes through to a `.rbxm` and reads back `Loop` and
+/// `Priority`.
+fn converted_settings(nodes: &[Node]) -> (Variant, Variant) {
+    let clip = clip_from_scene(&scene::read(nodes).unwrap()).unwrap();
+    let bytes = write_keyframe_sequence(&clip, "settings").unwrap();
+    let (dom, sequence) = decode(&bytes);
+    let sequence = dom.get_by_ref(sequence).unwrap();
+    (
+        property(sequence, "Loop").clone(),
+        property(sequence, "Priority").clone(),
+    )
+}
+
+#[test]
+fn clip_settings_default_to_not_looped_action() {
+    let (is_looped, priority) = converted_settings(&settings_fbx(None, None));
+    assert_eq!(is_looped, Variant::Bool(false));
+    assert_eq!(priority, Variant::Enum(Enum::from_u32(2)));
+}
+
+#[test]
+fn clip_settings_from_an_int32_bool_and_a_kstring() {
+    let nodes = settings_fbx(
+        Some(("roblox_priority", "KString", string("Action2"))),
+        Some(("roblox_looped", "bool", Property::I32(1))),
+    );
+    let (is_looped, priority) = converted_settings(&nodes);
+    assert_eq!(is_looped, Variant::Bool(true));
+    assert_eq!(priority, Variant::Enum(Enum::from_u32(3)));
+}
+
+#[test]
+fn clip_settings_from_a_numeric_priority() {
+    let nodes = settings_fbx(
+        Some(("roblox_looped", "bool", Property::I32(0))),
+        Some(("roblox_priority", "int", Property::I32(4))),
+    );
+    let (is_looped, priority) = converted_settings(&nodes);
+    assert_eq!(is_looped, Variant::Bool(false));
+    assert_eq!(priority, Variant::Enum(Enum::from_u32(4)));
+}
+
+#[test]
+fn clip_settings_reject_an_unknown_priority() {
+    let nodes = settings_fbx(Some(("roblox_priority", "KString", string("Fast"))), None);
+    assert!(scene::read(&nodes).is_err());
+}
+
+#[test]
+fn an_axis_without_a_curve_holds_its_curve_nodes_value() {
+    let mut nodes = settings_fbx(None, None);
+    let curve_node = &mut nodes[1].children[2];
+    curve_node.children.push(node(
+        "Properties70",
+        Vec::new(),
+        vec![node(
+            "P",
+            vec![
+                string("d|Y"),
+                string("Number"),
+                string(""),
+                string("A"),
+                Property::F64(2.5),
+            ],
+            Vec::new(),
+        )],
+    ));
+    let scene = scene::read(&nodes).unwrap();
+    let translation = scene.bones[0].translation.sample(0.0);
+    assert_eq!(translation, [0.0, 2.5, 0.0]);
+}
+
+#[test]
+fn rejects_an_hour_long_clip() {
+    let mut scene = test_scene();
+    let hours = curve(&[(0, 0.0), (60 * 60 * 60 + 1, 1.0)]);
+    scene.bones[2].translation.axes[0] = Axis::Curve(hours);
+    let error = clip_from_scene(&scene).err().unwrap();
+    assert!(error.to_string().contains("3600 seconds"), "{error}");
 }

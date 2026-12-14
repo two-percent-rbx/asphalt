@@ -7,7 +7,7 @@ use super::{
     reader::{Node, Property},
 };
 use anyhow::{Context, bail};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 pub const TICKS_PER_SECOND: f64 = 46_186_158_000.0;
 
@@ -30,10 +30,16 @@ pub struct Bone {
     pub pre_post: Option<(Mat3, Mat3)>,
 }
 
-/// One `Lcl` property: its static value and the curve on each axis, if any.
+/// One `Lcl` property: its static value, which is the rest, and on each axis
+/// either a curve or the value the axis holds without one.
 pub struct Channel {
     pub value: Vec3,
-    pub curves: [Option<Curve>; 3],
+    pub axes: [Axis; 3],
+}
+
+pub enum Axis {
+    Curve(Curve),
+    Held(f64),
 }
 
 pub struct Curve {
@@ -52,18 +58,25 @@ pub enum Interpolation {
 impl Bone {
     pub fn is_animated(&self) -> bool {
         self.translation
-            .curves
-            .iter()
-            .chain(&self.rotation.curves)
-            .any(Option::is_some)
+            .curves()
+            .chain(self.rotation.curves())
+            .next()
+            .is_some()
     }
 }
 
 impl Channel {
+    pub fn curves(&self) -> impl Iterator<Item = &Curve> {
+        self.axes.iter().filter_map(|axis| match axis {
+            Axis::Curve(curve) => Some(curve),
+            Axis::Held(_) => None,
+        })
+    }
+
     pub fn sample(&self, tick: f64) -> Vec3 {
-        [0, 1, 2].map(|axis| match &self.curves[axis] {
-            Some(curve) => curve.sample(tick),
-            None => self.value[axis],
+        [0, 1, 2].map(|axis| match &self.axes[axis] {
+            Axis::Curve(curve) => curve.sample(tick),
+            Axis::Held(value) => *value,
         })
     }
 }
@@ -280,7 +293,9 @@ pub fn read(nodes: &[Node]) -> anyhow::Result<Scene> {
         .context("FBX has no Objects")?;
 
     let mut models = BTreeMap::new();
-    let mut curve_nodes = BTreeSet::new();
+    // Each curve node's `d|X`, `d|Y` and `d|Z`: what an axis without a curve
+    // holds.
+    let mut curve_nodes = BTreeMap::new();
     let mut curves = BTreeMap::new();
     for node in &objects.children {
         match node.name.as_str() {
@@ -307,7 +322,10 @@ pub fn read(nodes: &[Node]) -> anyhow::Result<Scene> {
                 );
             }
             "AnimationCurveNode" => {
-                curve_nodes.insert(object_id(node)?);
+                let props = properties70(node);
+                let defaults = [b"d|X", b"d|Y", b"d|Z"]
+                    .map(|name| props.get(name.as_slice())?.first()?.as_f64());
+                curve_nodes.insert(object_id(node)?, defaults);
             }
             "AnimationCurve" => {
                 curves.insert(object_id(node)?, node);
@@ -333,10 +351,12 @@ pub fn read(nodes: &[Node]) -> anyhow::Result<Scene> {
         };
 
         match (kind, property) {
-            (b"OO", _) if models.contains_key(&child) => {
+            (b"OO", _)
+                if models.contains_key(&child) && (parent == 0 || models.contains_key(&parent)) =>
+            {
                 model_parents.insert(child, parent);
             }
-            (b"OP", Some(property)) if curve_nodes.contains(&child) => {
+            (b"OP", Some(property)) if curve_nodes.contains_key(&child) => {
                 let channel = match property {
                     b"Lcl Translation" => 0,
                     b"Lcl Rotation" => 1,
@@ -393,21 +413,25 @@ pub fn read(nodes: &[Node]) -> anyhow::Result<Scene> {
             "Lcl Rotation"
         };
         let value = model.vector(name, default)?;
-        let mut axes = [None, None, None];
+        let mut axes = value.map(Axis::Held);
         if let Some(curve_node) = channel_nodes.get(&(id, channel)) {
             for (axis, slot) in axes.iter_mut().enumerate() {
-                if let Some(curve) = axis_curves.get(&(*curve_node, axis)) {
-                    *slot = Some(
-                        read_curve(curves[curve])
-                            .with_context(|| format!("Failed to read {}'s {name}", model.name))?,
-                    );
+                match axis_curves.get(&(*curve_node, axis)) {
+                    Some(curve) => {
+                        *slot =
+                            Axis::Curve(read_curve(curves[curve]).with_context(|| {
+                                format!("Failed to read {}'s {name}", model.name)
+                            })?);
+                    }
+                    None => {
+                        if let Some(held) = curve_nodes[curve_node][axis] {
+                            *slot = Axis::Held(held);
+                        }
+                    }
                 }
             }
         }
-        Ok(Channel {
-            value,
-            curves: axes,
-        })
+        Ok(Channel { value, axes })
     };
 
     let mut bones: Vec<Bone> = Vec::new();

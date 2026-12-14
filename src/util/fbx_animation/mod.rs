@@ -38,6 +38,8 @@ use scene::{Interpolation, Scene, TICKS_PER_SECOND};
 const TRANSLATION_TOLERANCE: f64 = 0.004;
 /// The same for rotation, in radians.
 const ROTATION_TOLERANCE: f64 = 0.006;
+/// The longest clip converted, an hour.
+const MAX_SECONDS: f64 = 3600.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Priority {
@@ -176,13 +178,10 @@ fn key_time(frame: usize, fps: f64) -> f64 {
 /// Every bone's pose at every frame from frame 1, frame 0 being the rest.
 fn sample(scene: &Scene) -> anyhow::Result<Vec<Vec<Pose>>> {
     let curves = || {
-        scene.bones.iter().flat_map(|bone| {
-            bone.translation
-                .curves
-                .iter()
-                .chain(&bone.rotation.curves)
-                .flatten()
-        })
+        scene
+            .bones
+            .iter()
+            .flat_map(|bone| bone.translation.curves().chain(bone.rotation.curves()))
     };
 
     let end = curves()
@@ -192,6 +191,9 @@ fn sample(scene: &Scene) -> anyhow::Result<Vec<Vec<Pose>>> {
     let last_frame = (end as f64 * scene.fps / TICKS_PER_SECOND).round();
     if last_frame < 1.0 {
         bail!("FBX has no keys after frame 0, which holds the rest");
+    }
+    if last_frame > MAX_SECONDS * scene.fps {
+        bail!("FBX's animation runs past {MAX_SECONDS} seconds");
     }
 
     if curves().any(|curve| curve.interpolations.contains(&Interpolation::Cubic)) {
