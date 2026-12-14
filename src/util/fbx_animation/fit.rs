@@ -412,13 +412,16 @@ fn is_moving(samples: &Samples, first: usize, last: usize) -> bool {
 /// the farthest end within the tolerance, and failing that, the next sample.
 fn fit_joint(samples: &Samples, shared: &BTreeMap<usize, usize>) -> (Vec<Key>, bool) {
     let count = samples.exact.len();
-    let score = |first: usize, (last, easings): Key| -> (usize, usize, f64) {
+    // The farthest exact end from each sample, found once.
+    let mut farthest: Vec<Option<Option<Key>>> = vec![None; count];
+    let mut score = |first: usize, (last, easings): Key| -> (usize, usize, f64) {
         let is_shared = shared.get(&last).copied().unwrap_or(0);
         let error = noise_error(samples, first, last, easings);
         if last + 1 == count {
             return (count, is_shared, -error);
         }
-        match ends(samples, last, NOISE).next() {
+        let after = *farthest[last].get_or_insert_with(|| ends(samples, last, NOISE).next());
+        match after {
             Some((reach, after)) => (
                 reach,
                 is_shared,
@@ -516,6 +519,23 @@ pub struct Fitted {
     pub is_fast_path: bool,
 }
 
+/// `fit` of each joint, by index, the joints fitted side by side.
+fn each_joint<T: Send>(joints: &[Samples], fit: impl Fn(usize, &Samples) -> T + Sync) -> Vec<T> {
+    std::thread::scope(|scope| {
+        let fits: Vec<_> = joints
+            .iter()
+            .enumerate()
+            .map(|(index, samples)| {
+                let fit = &fit;
+                scope.spawn(move || fit(index, samples))
+            })
+            .collect();
+        fits.into_iter()
+            .map(|fit| fit.join().expect("a joint's fit panicked"))
+            .collect()
+    })
+}
+
 /// Fits keys to `count` samples of each joint, on whichever of Roblox's two
 /// paths needs fewer poses, the normal path on a tie, as it keeps easings.
 /// The fast path is also taken when no joint was baked from keys on the
@@ -525,10 +545,7 @@ pub fn fit(joints: &[Samples], count: usize) -> Fitted {
     // Fitted twice: the second time, each joint prefers the samples where the
     // first put the keys of other joints that move.
     let alone = BTreeMap::new();
-    let first_keys: Vec<Vec<Key>> = joints
-        .iter()
-        .map(|samples| fit_joint(samples, &alone).0)
-        .collect();
+    let first_keys: Vec<Vec<Key>> = each_joint(joints, |_, samples| fit_joint(samples, &alone).0);
     // A key counts where the joint moves into it or out of it.
     let moving_keys = |samples: &Samples, keys: &[Key]| -> Vec<usize> {
         (0..keys.len())
@@ -550,17 +567,15 @@ pub fn fit(joints: &[Samples], count: usize) -> Fitted {
     for &sample in own_keys.iter().flatten() {
         *keyed.entry(sample).or_default() += 1;
     }
-    let (normal, is_baked): (Vec<Vec<Key>>, Vec<bool>) = joints
-        .iter()
-        .zip(&own_keys)
-        .map(|(samples, own)| {
-            let mut shared = keyed.clone();
-            for sample in own {
-                *shared.get_mut(sample).unwrap() -= 1;
-            }
-            fit_joint(samples, &shared)
-        })
-        .unzip();
+    let (normal, is_baked): (Vec<Vec<Key>>, Vec<bool>) = each_joint(joints, |index, samples| {
+        let mut shared = keyed.clone();
+        for sample in &own_keys[index] {
+            *shared.get_mut(sample).unwrap() -= 1;
+        }
+        fit_joint(samples, &shared)
+    })
+    .into_iter()
+    .unzip();
 
     let step = fast_path_step(joints, count);
     let fast: Vec<Key> = (0..count)
