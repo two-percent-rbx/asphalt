@@ -407,10 +407,15 @@ fn is_moving(samples: &Samples, first: usize, last: usize) -> bool {
 /// taken stops instead at the first sample where other joints have keys, if
 /// it can, so it keys where the rest do.
 ///
-/// Failing that, a joint that has moved along a segment within float noise
-/// was baked from keys, and its next key is the next sample. Any other takes
-/// the farthest end within the tolerance, and failing that, the next sample.
-fn fit_joint(samples: &Samples, shared: &BTreeMap<usize, usize>) -> (Vec<Key>, bool) {
+/// Failing that, a joint baked from keys, which `is_baked` says or which
+/// has moved along a segment within float noise, takes the next sample as
+/// its next key. Any other takes the farthest end within the tolerance, and
+/// failing that, the next sample.
+fn fit_joint(
+    samples: &Samples,
+    shared: &BTreeMap<usize, usize>,
+    is_baked: bool,
+) -> (Vec<Key>, bool) {
     let count = samples.exact.len();
     // The farthest exact end from each sample, found once.
     let mut farthest: Vec<Option<Option<Key>>> = vec![None; count];
@@ -433,7 +438,7 @@ fn fit_joint(samples: &Samples, shared: &BTreeMap<usize, usize>) -> (Vec<Key>, b
 
     let mut keys = Vec::new();
     let mut first = 0;
-    let mut is_baked = false;
+    let mut is_baked = is_baked;
     while first + 1 < count {
         let exact = ends(samples, first, NOISE)
             .take(LOOKAHEAD)
@@ -543,9 +548,15 @@ fn each_joint<T: Send>(joints: &[Samples], fit: impl Fn(usize, &Samples) -> T + 
 /// baked from the fast path keyed at every frame.
 pub fn fit(joints: &[Samples], count: usize) -> Fitted {
     // Fitted twice: the second time, each joint prefers the samples where the
-    // first put the keys of other joints that move.
+    // first put the keys of other joints that move, and is baked from keys if
+    // any joint was. A joint still until a key that eases slowly out of it
+    // would otherwise take a segment that's only within the tolerance.
     let alone = BTreeMap::new();
-    let first_keys: Vec<Vec<Key>> = each_joint(joints, |_, samples| fit_joint(samples, &alone).0);
+    let (first_keys, was_baked): (Vec<Vec<Key>>, Vec<bool>) =
+        each_joint(joints, |_, samples| fit_joint(samples, &alone, false))
+            .into_iter()
+            .unzip();
+    let is_clip_baked = was_baked.contains(&true);
     // A key counts where the joint moves into it or out of it.
     let moving_keys = |samples: &Samples, keys: &[Key]| -> Vec<usize> {
         (0..keys.len())
@@ -572,7 +583,7 @@ pub fn fit(joints: &[Samples], count: usize) -> Fitted {
         for sample in &own_keys[index] {
             *shared.get_mut(sample).unwrap() -= 1;
         }
-        fit_joint(samples, &shared)
+        fit_joint(samples, &shared, is_clip_baked)
     })
     .into_iter()
     .unzip();

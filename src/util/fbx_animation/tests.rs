@@ -680,6 +680,71 @@ fn converting_what_a_conversion_plays_gives_the_same_keys() {
     }
 }
 
+/// An Arm baked from Linear keys and a Dial that rests, then eases out over
+/// one-frame Linear keys that a Cubic Out from its rest plays within the
+/// tolerance, but not within float noise.
+fn easing_out_scene() -> Scene {
+    let arm = curve(&[(0, 0.0), (1, 0.0), (5, 0.4), (8, 0.9), (13, 0.0)]);
+    let dial = curve(&[
+        (0, 0.0),
+        (5, 0.0),
+        (6, 0.0),
+        (7, -0.0002),
+        (8, -0.0008),
+        (10, -0.0032),
+        (13, -0.0094),
+    ]);
+    Scene {
+        fps: 60.0,
+        bones: vec![
+            bone("Root", None, vec![1, 2], None),
+            bone("Arm", Some(0), Vec::new(), Some(arm)),
+            bone("Dial", Some(0), Vec::new(), Some(dial)),
+        ],
+        is_looped: None,
+        priority: None,
+        held: Vec::new(),
+    }
+}
+
+/// The frames a joint is keyed at, and their easings.
+fn frame_keys(playback: &Playback, name: &str, fps: f64) -> Vec<(i64, Easing)> {
+    playback.keys[name]
+        .iter()
+        .map(|key| ((playback.times[key.0] * fps).round() as i64 + 1, key.3))
+        .collect()
+}
+
+#[test]
+fn a_baked_clip_keys_a_joint_easing_out_of_rest_at_its_frames() {
+    let scene = easing_out_scene();
+    let (playback, _) = check_played(&scene);
+    let dial = frame_keys(&playback, "Dial", scene.fps);
+    let frames: Vec<i64> = dial.iter().map(|key| key.0).collect();
+    assert!(frames.windows(4).any(|run| run == [5, 6, 7, 8]));
+    assert!(dial.iter().all(|key| key.1.is_linear()));
+
+    // Converting what it plays gives the same keys.
+    let mut rebaked = easing_out_scene();
+    for bone in &mut rebaked.bones[1..] {
+        let frames: Vec<(i64, f32)> = std::iter::once((0, 0.0))
+            .chain((0..13).map(|sample| {
+                let time = key_time(sample, scene.fps);
+                let (translation, _) = playback.sample(&bone.name, time).unwrap();
+                (sample as i64 + 1, translation[0] as f32)
+            }))
+            .collect();
+        bone.translation.axes[0] = Axis::Curve(curve(&frames));
+    }
+    let (again, _) = written(&rebaked);
+    for name in ["Arm", "Dial"] {
+        assert_eq!(
+            frame_keys(&again, name, scene.fps),
+            frame_keys(&playback, name, scene.fps)
+        );
+    }
+}
+
 #[test]
 fn an_nlerp_sequence_comes_back_on_the_fast_path() {
     // Linear keys every 4 frames of a turn about a tilted axis, blended as
