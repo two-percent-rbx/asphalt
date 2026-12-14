@@ -1,5 +1,6 @@
 use super::*;
-use math::{Quat, Vec3};
+use fit::{ROTATION_TOLERANCE, TRANSLATION_TOLERANCE};
+use math::{Mat3, Quat, Vec3};
 use rbx_dom_weak::{Instance, types::Variant, ustr};
 use reader::{Node, Property};
 use scene::{Axis, Bone, Channel, Curve};
@@ -43,7 +44,15 @@ struct DecodedPose {
     name: String,
     parent: Option<String>,
     weight: f32,
+    easing: Easing,
     numbers: [f64; 12],
+}
+
+fn enum_value(variant: &Variant) -> u32 {
+    let Variant::Enum(value) = variant else {
+        panic!("Not an enum: {variant:?}");
+    };
+    value.to_u32()
 }
 
 /// Every pose under `instance`, depth first.
@@ -56,12 +65,17 @@ fn collect_poses(
     for child in instance.children() {
         let pose = dom.get_by_ref(*child).unwrap();
         assert_eq!(pose.class, "Pose");
-        assert_eq!(
-            property(pose, "EasingStyle"),
-            &Variant::Enum(Enum::from_u32(0)),
-            "{} is not Linear",
-            pose.name
-        );
+        let style = enum_value(property(pose, "EasingStyle"));
+        let direction = enum_value(property(pose, "EasingDirection"));
+        let easing = match (style, direction) {
+            (0, 0) => Easing::Linear,
+            (0, 1) => Easing::LinearOut,
+            (0, 2) => Easing::LinearInOut,
+            (3, 0) => Easing::CubicIn,
+            (3, 1) => Easing::CubicOut,
+            (3, 2) => Easing::CubicInOut,
+            _ => panic!("{} has EasingStyle {style}", pose.name),
+        };
         let Variant::Float32(weight) = *property(pose, "Weight") else {
             panic!("{}'s Weight is not a float", pose.name);
         };
@@ -69,6 +83,7 @@ fn collect_poses(
             name: pose.name.clone(),
             parent: parent.map(str::to_owned),
             weight,
+            easing,
             numbers: cframe_numbers(property(pose, "CFrame")),
         });
         collect_poses(dom, pose, Some(&pose.name), out);
@@ -86,9 +101,8 @@ fn decode(bytes: &[u8]) -> (WeakDom, rbx_dom_weak::types::Ref) {
 }
 
 /// Converts `<name>.fbx` and checks it against `<name>.expected.json`: every
-/// key on a frame, the pose tree's names, parents and weights, every expected
-/// frame played within the thinning's tolerance, and each one kept within
-/// `POSE_TOLERANCE`. Returns the worst difference of a kept pose.
+/// key on a frame, each pose's parent and weight, every expected frame played
+/// within the tolerance, and each pose kept at one within `POSE_TOLERANCE`. Returns the worst difference of a kept pose.
 fn check_fixture(name: &str) -> f64 {
     let bytes = fbx_to_keyframe_sequence(&fixture(&format!("{name}.fbx")), name).unwrap();
     let expected: Value =
@@ -121,19 +135,23 @@ fn check_fixture(name: &str) -> f64 {
             ((f64::from(*time) * fps).round() / fps) as f32,
             "{time} is not a frame's time"
         );
-        assert_eq!(poses.len(), expected_bones.len(), "Poses at {time}");
-        for (pose, expected_bone) in poses.iter().zip(expected_bones) {
+        for pose in poses {
             let bone = &pose.name;
-            assert_eq!(bone, expected_bone["name"].as_str().unwrap());
+            let expected_bone = expected_bones
+                .iter()
+                .find(|expected_bone| expected_bone["name"] == bone.as_str())
+                .unwrap_or_else(|| panic!("{bone} is not an expected bone"));
             assert_eq!(
                 pose.parent.as_deref(),
                 expected_bone["parent"].as_str(),
                 "{bone}'s parent"
             );
-            assert_eq!(
-                f64::from(pose.weight),
-                expected_bone["weight"].as_f64().unwrap(),
-                "{bone}'s weight"
+            // An animated bone not keyed in a keyframe may carry the ones
+            // below it, at weight 0.
+            let weight = f64::from(pose.weight);
+            assert!(
+                weight == expected_bone["weight"].as_f64().unwrap() || weight == 0.0,
+                "{bone}'s weight is {weight}"
             );
         }
     }
@@ -157,8 +175,11 @@ fn check_fixture(name: &str) -> f64 {
                 .map(|number| number.as_f64().unwrap())
                 .collect();
 
-            if let Some((_, poses)) = kept {
-                let pose = poses.iter().find(|pose| pose.name == bone).unwrap();
+            if let Some(pose) = kept.and_then(|(_, poses)| {
+                poses
+                    .iter()
+                    .find(|pose| pose.name == bone && pose.weight > 0.0)
+            }) {
                 for (index, expected_number) in expected_numbers.iter().enumerate() {
                     let difference = (pose.numbers[index] - expected_number).abs();
                     worst = worst.max(difference);
@@ -218,10 +239,10 @@ fn assert_near(bone: &str, time: f64, played: (&Vec3, &Quat), expected: (&Vec3, 
 /// poses of it with weight, a weight-0 pose is skipped, it holds before its
 /// first key and after its last, and it blends by rotation vector, or by
 /// nlerp in a sequence that keys every joint in every keyframe or in none and
-/// is evenly spaced. Every pose is Linear.
+/// is evenly spaced and all Linear.
 struct Playback {
     times: Vec<f64>,
-    keys: BTreeMap<String, Vec<(usize, Vec3, Quat)>>,
+    keys: BTreeMap<String, Vec<(usize, Vec3, Quat, Easing)>>,
     is_nlerp: bool,
 }
 
@@ -240,22 +261,25 @@ impl Playback {
             keyframes.push((time, poses));
         }
 
-        let mut keys: BTreeMap<String, Vec<(usize, Vec3, Quat)>> = BTreeMap::new();
+        let mut keys: BTreeMap<String, Vec<(usize, Vec3, Quat, Easing)>> = BTreeMap::new();
+        let mut is_linear = true;
         for (index, (_, poses)) in keyframes.iter().enumerate() {
             for pose in poses {
+                is_linear &= pose.easing.is_linear();
                 let entry = keys.entry(pose.name.clone()).or_default();
                 if pose.weight > 0.0 {
                     let (translation, rotation) = turn(&pose.numbers);
-                    entry.push((index, translation, rotation));
+                    entry.push((index, translation, rotation, pose.easing));
                 }
             }
         }
 
         let times: Vec<f64> = keyframes.iter().map(|(time, _)| f64::from(*time)).collect();
         let gaps: Vec<f64> = times.windows(2).map(|pair| pair[1] - pair[0]).collect();
-        let is_nlerp = keys
-            .values()
-            .all(|keys| keys.is_empty() || keys.len() == times.len())
+        let is_nlerp = is_linear
+            && keys
+                .values()
+                .all(|keys| keys.is_empty() || keys.len() == times.len())
             && gaps.iter().all(|gap| (gap - gaps[0]).abs() <= 1e-4);
 
         (
@@ -284,7 +308,7 @@ impl Playback {
             .unwrap();
         let (from, to) = (&pair[0], &pair[1]);
         let (start, end) = (self.times[from.0], self.times[to.0]);
-        let alpha = (time - start) / (end - start);
+        let alpha = from.3.ease((time - start) / (end - start));
         let to_rotation = math::same_side(&from.2, &to.2);
         let rotation = if self.is_nlerp {
             math::nlerp(&from.2, &to_rotation, alpha)
@@ -339,11 +363,15 @@ fn priorities_by_name_and_value() {
 }
 
 fn curve(frames: &[(i64, f32)]) -> Curve {
-    let ticks_per_frame = (TICKS_PER_SECOND / 60.0) as i64;
+    curve_at(60.0, frames)
+}
+
+/// A curve of Linear keys at frames of `fps`.
+fn curve_at(fps: f64, frames: &[(i64, f32)]) -> Curve {
     Curve {
         times: frames
             .iter()
-            .map(|(frame, _)| frame * ticks_per_frame)
+            .map(|(frame, _)| frame_tick(*frame as usize, fps))
             .collect(),
         values: frames.iter().map(|(_, value)| *value).collect(),
         interpolations: vec![Interpolation::Linear; frames.len()],
@@ -386,27 +414,62 @@ fn test_scene() -> Scene {
         ],
         is_looped: None,
         priority: None,
+        held: Vec::new(),
     }
+}
+
+/// The scene's clip written and read back.
+fn written(scene: &Scene) -> (Playback, Vec<(f32, Vec<DecodedPose>)>) {
+    let clip = clip_from_scene(scene).unwrap();
+    let (dom, sequence) = decode(&write_keyframe_sequence(&clip, "written").unwrap());
+    Playback::read(&dom, dom.get_by_ref(sequence).unwrap())
+}
+
+/// Each keyframe's poses as (name, weight).
+fn weights(keyframes: &[(f32, Vec<DecodedPose>)]) -> Vec<Vec<(&str, f32)>> {
+    keyframes
+        .iter()
+        .map(|(_, poses)| {
+            poses
+                .iter()
+                .map(|pose| (pose.name.as_str(), pose.weight))
+                .collect()
+        })
+        .collect()
 }
 
 #[test]
 fn unanimated_bones_carry_weight_zero_or_are_left_out() {
-    let clip = clip_from_scene(&test_scene()).unwrap();
-    assert_eq!(clip.weights, vec![Some(0.0), Some(0.0), Some(1.0), None]);
+    let (_, keyframes) = written(&test_scene());
+    let carried = vec![("Root", 0.0), ("Middle", 0.0), ("Animated", 1.0)];
+    assert_eq!(weights(&keyframes), vec![carried; 3]);
 }
 
 #[test]
 fn frame_zero_is_never_converted() {
-    let clip = clip_from_scene(&test_scene()).unwrap();
-    let frames: Vec<f64> = clip
-        .keys
+    let (playback, keyframes) = written(&test_scene());
+    let moves: Vec<f64> = playback.keys["Animated"]
         .iter()
-        .map(|(_, poses)| poses[2].translation[0])
+        .map(|key| key.1[0])
         .collect();
-    // Frames 1, 2 and 3; 2 is kept since 1 to 3 bends.
-    assert_eq!(frames, vec![1.0, 2.0, 4.0]);
-    let times: Vec<f64> = clip.keys.iter().map(|(time, _)| *time).collect();
-    assert_eq!(times, vec![0.0, 1.0 / 60.0, 2.0 / 60.0]);
+    // Frames 1, 2 and 3; 2 is kept since no easing takes 1 to 3 through it.
+    assert_eq!(moves, vec![1.0, 2.0, 4.0]);
+    let times: Vec<f32> = keyframes.iter().map(|(time, _)| *time).collect();
+    assert_eq!(
+        times,
+        vec![0.0, (1.0f64 / 60.0) as f32, (2.0f64 / 60.0) as f32]
+    );
+}
+
+#[test]
+fn times_are_the_nearest_float32() {
+    assert_eq!(key_time(18, 300.0) as f32, "0.06".parse::<f32>().unwrap());
+    assert_eq!(key_time(15, 120.0) as f32, 0.125);
+    assert_eq!(
+        key_time(7, 600.0) as f32,
+        "0.011666667".parse::<f32>().unwrap()
+    );
+    assert_eq!(key_time(53, 60.0) as f32, (53.0f64 / 60.0) as f32);
 }
 
 /// A curve keyed at every frame from 0 to `last`, `value` of the frame.
@@ -418,15 +481,13 @@ fn baked(last: i64, value: impl Fn(f64) -> f64) -> Curve {
 }
 
 /// Writes and reads back the scene's clip, and checks that every frame plays
-/// within the thinning's tolerance. Returns how many keyframes it has.
-fn check_played(scene: &Scene) -> usize {
+/// within the tolerance. Returns the playback and keyframes.
+fn check_played(scene: &Scene) -> (Playback, Vec<(f32, Vec<DecodedPose>)>) {
     let frames = sample(scene).unwrap();
-    let clip = clip_from_scene(scene).unwrap();
-    let (dom, sequence) = decode(&write_keyframe_sequence(&clip, "played").unwrap());
-    let (playback, keyframes) = Playback::read(&dom, dom.get_by_ref(sequence).unwrap());
+    let (playback, keyframes) = written(scene);
 
     for (index, poses) in frames.iter().enumerate() {
-        let time = key_time(index + 1, scene.fps);
+        let time = key_time(index, scene.fps);
         for (bone, pose) in scene.bones.iter().zip(poses) {
             if !bone.is_animated() {
                 continue;
@@ -441,11 +502,11 @@ fn check_played(scene: &Scene) -> usize {
             );
         }
     }
-    keyframes.len()
+    (playback, keyframes)
 }
 
 /// A bone that spins all the way round Y while it rocks about X and Z and
-/// moves, over two seconds.
+/// moves, over two seconds, which needs keys at most frames.
 fn spinning_scene() -> Scene {
     let mut scene = test_scene();
     let spinning = &mut scene.bones[2];
@@ -460,19 +521,213 @@ fn spinning_scene() -> Scene {
 
 #[test]
 fn thinned_frames_play_within_tolerance() {
-    let count = check_played(&spinning_scene());
-    assert!(count < 120, "{count} of 120 frames kept");
+    check_played(&spinning_scene());
 }
 
 #[test]
-fn evenly_spaced_frames_that_nlerp_misses_are_all_kept() {
+fn evenly_spaced_keys_that_nlerp_misses_are_kept_off_the_fast_path() {
     // A steady turn about Y: by rotation vector the first and last frames
-    // blend to every frame between, but two keys are evenly spaced, and nlerp
-    // lags a third of the way through a 127.5 degree turn.
+    // blend to every frame between, but two Linear keys are evenly spaced,
+    // and nlerp lags a third of the way through a 127.5 degree turn. The last
+    // key is made Cubic, which shapes nothing.
     let mut scene = test_scene();
     scene.bones[2].translation.axes[0] = Axis::Held(0.0);
     scene.bones[2].rotation.axes[1] = Axis::Curve(curve(&[(0, 0.0), (4, 170.0)]));
-    assert_eq!(check_played(&scene), 4);
+    let (playback, keyframes) = check_played(&scene);
+    assert_eq!(keyframes.len(), 2);
+    assert!(!playback.is_nlerp);
+    assert_eq!(playback.keys["Animated"][1].3, Easing::CubicInOut);
+}
+
+/// Euler angles in degrees, XYZ, of a rotation: `Rz * Ry * Rx`.
+fn euler_xyz(m: &Mat3) -> Vec3 {
+    let y = (-m[2][0]).clamp(-1.0, 1.0).asin();
+    let x = m[2][1].atan2(m[2][2]);
+    let z = m[1][0].atan2(m[0][0]);
+    [x, y, z].map(f64::to_degrees)
+}
+
+fn mat_from_quat(q: &Quat) -> Mat3 {
+    let [w, x, y, z] = *q;
+    [
+        [
+            1.0 - 2.0 * (y * y + z * z),
+            2.0 * (x * y - w * z),
+            2.0 * (x * z + w * y),
+        ],
+        [
+            2.0 * (x * y + w * z),
+            1.0 - 2.0 * (x * x + z * z),
+            2.0 * (y * z - w * x),
+        ],
+        [
+            2.0 * (x * z - w * y),
+            2.0 * (y * z + w * x),
+            1.0 - 2.0 * (x * x + y * y),
+        ],
+    ]
+}
+
+/// A one-bone scene at `fps` that bakes what `pose` gives at each sample:
+/// frame 0 is rest and frame 1 is sample 0.
+fn baked_scene(fps: f64, count: usize, pose: impl Fn(usize) -> (Vec3, Quat)) -> Scene {
+    let poses: Vec<(Vec3, Vec3)> = (0..count)
+        .map(|sample| {
+            let (translation, rotation) = pose(sample);
+            (translation, euler_xyz(&mat_from_quat(&rotation)))
+        })
+        .collect();
+    let axis = |value: &dyn Fn(&(Vec3, Vec3)) -> f64| {
+        let frames: Vec<(i64, f32)> = std::iter::once((0, 0.0))
+            .chain(
+                poses
+                    .iter()
+                    .enumerate()
+                    .map(|(sample, pose)| (sample as i64 + 1, value(pose) as f32)),
+            )
+            .collect();
+        Axis::Curve(curve_at(fps, &frames))
+    };
+
+    let mut bone = bone("Bone", None, Vec::new(), None);
+    bone.translation.axes = [0, 1, 2].map(|i| axis(&|pose| pose.0[i]));
+    bone.rotation.axes = [0, 1, 2].map(|i| axis(&|pose| pose.1[i]));
+    Scene {
+        fps,
+        bones: vec![bone],
+        is_looped: None,
+        priority: None,
+        held: Vec::new(),
+    }
+}
+
+/// A KeyframeSequence's keys played at `sample`, `fps` to the second.
+fn eased(keys: &[(usize, Vec3, Vec3, Easing)], sample: usize) -> (Vec3, Quat) {
+    let index = keys
+        .windows(2)
+        .position(|pair| sample <= pair[1].0)
+        .unwrap();
+    let (from, to) = (&keys[index], &keys[index + 1]);
+    let alpha = from
+        .3
+        .ease((sample - from.0) as f64 / (to.0 - from.0) as f64);
+    let turn = |translation: Vec3, vector: &Vec3| fit::Turn {
+        translation,
+        rotation: math::from_rotation_vector(vector),
+    };
+    let segment = fit::Segment::new(
+        &turn(from.1, &from.2),
+        &turn(to.1, &to.2),
+        fit::Blend::RotationVector,
+    );
+    let played = segment.at(alpha);
+    (played.translation, played.rotation)
+}
+
+/// A two-second clip at 120 a second of three eased segments over a tilted
+/// turn, then a Linear one.
+fn eased_scene() -> Scene {
+    let keys = [
+        (0, [0.0, 0.0, 0.0], [0.1, 0.2, -0.1], Easing::CubicOut),
+        (72, [0.0, 0.5, 0.25], [1.2, -0.4, 0.3], Easing::CubicInOut),
+        (150, [0.25, 0.25, 0.0], [-0.3, 1.5, 0.6], Easing::CubicIn),
+        (204, [0.0, 0.0, 0.5], [0.4, 0.4, 0.4], Easing::Linear),
+        (240, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], Easing::Linear),
+    ];
+    baked_scene(120.0, 241, |sample| eased(&keys, sample))
+}
+
+#[test]
+fn eased_keys_come_back_as_they_were() {
+    let (playback, keyframes) = check_played(&eased_scene());
+    let times: Vec<f32> = keyframes.iter().map(|(time, _)| *time).collect();
+    let expected: Vec<f32> = [0, 72, 150, 204, 240]
+        .map(|sample| (sample as f64 / 120.0) as f32)
+        .to_vec();
+    assert_eq!(times, expected);
+    // The last key's easing shapes nothing, so it isn't compared.
+    let easings: Vec<Easing> = playback.keys["Bone"].iter().map(|key| key.3).collect();
+    assert_eq!(
+        easings[..4],
+        [
+            Easing::CubicOut,
+            Easing::CubicInOut,
+            Easing::CubicIn,
+            Easing::Linear,
+        ]
+    );
+}
+
+#[test]
+fn converting_what_a_conversion_plays_gives_the_same_keys() {
+    let scene = eased_scene();
+    let (playback, keyframes) = written(&scene);
+    let rebaked = baked_scene(scene.fps, 241, |sample| {
+        playback
+            .sample("Bone", key_time(sample, scene.fps))
+            .unwrap()
+    });
+    let (again, again_keyframes) = written(&rebaked);
+
+    let times = |keyframes: &[(f32, Vec<DecodedPose>)]| -> Vec<f32> {
+        keyframes.iter().map(|(time, _)| *time).collect()
+    };
+    assert_eq!(times(&keyframes), times(&again_keyframes));
+    for (key, again) in playback.keys["Bone"].iter().zip(&again.keys["Bone"]) {
+        assert_eq!(key.3, again.3);
+        assert!(math::length(&math::sub(&key.1, &again.1)) < 1e-5);
+        assert!(math::angle_between(&key.2, &again.2) < 1e-5);
+    }
+}
+
+#[test]
+fn an_nlerp_sequence_comes_back_on_the_fast_path() {
+    // Linear keys every 4 frames of a turn about a tilted axis, blended as
+    // Roblox's fast path blends them.
+    let keys: Vec<(usize, Quat)> = (0..=6)
+        .map(|key| {
+            let angle = key as f64 * 30.0;
+            let turn = math::mul(
+                &math::axis_rotation(0, angle),
+                &math::axis_rotation(2, angle / 2.0),
+            );
+            (key * 4, math::quat_from_mat(&turn))
+        })
+        .collect();
+    let scene = baked_scene(60.0, 25, |sample| {
+        let index = (sample / 4).min(5);
+        let (from, to) = (&keys[index], &keys[index + 1]);
+        let alpha = (sample - from.0) as f64 / 4.0;
+        let to_rotation = math::same_side(&from.1, &to.1);
+        ([0.0; 3], math::nlerp(&from.1, &to_rotation, alpha))
+    });
+    let (playback, keyframes) = check_played(&scene);
+    assert!(playback.is_nlerp);
+    assert_eq!(keyframes.len(), 7);
+}
+
+#[test]
+fn a_held_bone_is_identity_in_every_keyframe_over_its_curves() {
+    let mut scene = test_scene();
+    scene.bones[3].rotation.axes[0] = Axis::Curve(curve(&[(0, 0.0), (3, 0.0001)]));
+    scene.held = vec![3];
+    let (playback, keyframes) = written(&scene);
+    let pose = vec![
+        ("Root", 0.0),
+        ("Middle", 0.0),
+        ("Animated", 1.0),
+        ("Still", 1.0),
+    ];
+    assert_eq!(weights(&keyframes), vec![pose; 3]);
+    for (_, poses) in &keyframes {
+        let still = poses.iter().find(|pose| pose.name == "Still").unwrap();
+        assert_eq!(
+            still.numbers,
+            [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+        );
+        assert_eq!(still.easing, Easing::Linear);
+    }
+    assert_eq!(playback.keys["Still"].len(), 3);
 }
 
 fn node(name: &str, props: Vec<Property>, children: Vec<Node>) -> Node {
@@ -668,4 +923,63 @@ fn rejects_an_hour_long_clip() {
     scene.bones[2].translation.axes[0] = Axis::Curve(hours);
     let error = clip_from_scene(&scene).err().unwrap();
     assert!(error.to_string().contains("3600 seconds"), "{error}");
+}
+
+/// `settings_fbx`'s nodes at a custom frame rate.
+fn custom_rate_fbx(fps: f64) -> Vec<Node> {
+    let mut nodes = settings_fbx(None, None);
+    let p = |name: &str, ty: &str, value: Property| {
+        node(
+            "P",
+            vec![string(name), string(ty), string(""), string(""), value],
+            Vec::new(),
+        )
+    };
+    nodes[0].children = vec![node(
+        "Properties70",
+        Vec::new(),
+        vec![
+            p("TimeMode", "enum", Property::I32(14)),
+            p("CustomFrameRate", "double", Property::F64(fps)),
+        ],
+    )];
+    nodes
+}
+
+#[test]
+fn reads_a_custom_frame_rate() {
+    assert_eq!(scene::read(&custom_rate_fbx(300.0)).unwrap().fps, 300.0);
+    assert_eq!(scene::read(&custom_rate_fbx(600.0)).unwrap().fps, 600.0);
+}
+
+#[test]
+fn rejects_a_frame_rate_out_of_range() {
+    for fps in [0.0, -60.0, f64::NAN, f64::INFINITY, 5000.0] {
+        assert!(scene::read(&custom_rate_fbx(fps)).is_err(), "{fps}");
+    }
+}
+
+#[test]
+fn held_bones_by_name() {
+    let held = |value: &str| {
+        let nodes = settings_fbx(Some(("roblox_held", "KString", string(value))), None);
+        scene::read(&nodes).map(|scene| scene.held)
+    };
+    assert_eq!(held("").unwrap(), Vec::<usize>::new());
+    assert_eq!(held("Bone").unwrap(), vec![0]);
+    let error = held("Bone,Nope").err().unwrap();
+    assert!(error.to_string().contains("Nope"), "{error}");
+    assert_eq!(
+        scene::read(&settings_fbx(None, None)).unwrap().held,
+        Vec::<usize>::new()
+    );
+}
+
+#[test]
+fn a_held_bone_overrides_its_curves() {
+    let nodes = settings_fbx(Some(("roblox_held", "KString", string("Bone"))), None);
+    let (playback, keyframes) = written(&scene::read(&nodes).unwrap());
+    assert_eq!(weights(&keyframes), vec![vec![("Bone", 1.0)]]);
+    let (translation, rotation) = playback.sample("Bone", 0.0).unwrap();
+    assert_eq!((translation, rotation), ([0.0; 3], [1.0, 0.0, 0.0, 0.0]));
 }

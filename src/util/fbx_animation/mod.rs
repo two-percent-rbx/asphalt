@@ -26,18 +26,16 @@ use rbx_dom_weak::{
     types::{CFrame, Enum, Matrix3, Vector3},
 };
 
+mod fit;
 mod math;
 mod reader;
 mod scene;
 
-use math::{Mat3, Quat, Vec3};
+use fit::{Easing, Easings, Samples};
+use math::{Mat3, Vec3};
 use scene::{Interpolation, Scene, TICKS_PER_SECOND};
+use std::collections::{BTreeMap, BTreeSet};
 
-/// A blended pose may be this far from the frame it stands in for, in the
-/// units of the bones' translation (studs).
-const TRANSLATION_TOLERANCE: f64 = 0.0008;
-/// The same for rotation, in radians.
-const ROTATION_TOLERANCE: f64 = 0.0015;
 /// The longest clip converted, an hour.
 const MAX_SECONDS: f64 = 3600.0;
 
@@ -97,12 +95,13 @@ struct Clip {
     is_looped: bool,
     priority: Priority,
     names: Vec<String>,
-    /// Each bone's pose weight, `None` for a bone left out.
-    weights: Vec<Option<f32>>,
     children: Vec<Vec<usize>>,
     roots: Vec<usize>,
-    /// The kept frames' times in seconds, and every bone's pose at each.
-    keys: Vec<(f64, Vec<Pose>)>,
+    /// The keyframes' times in seconds.
+    times: Vec<f64>,
+    /// Each keyframe's poses of the bones keyed in it, and each one's easing. A
+    /// bone in `roblox_held` is the identity in every keyframe.
+    keys: Vec<Vec<Option<(Pose, Easing)>>>,
 }
 
 /// Converts the FBX in `data` into a `.rbxm` holding one KeyframeSequence
@@ -119,20 +118,55 @@ fn read_clip(data: &[u8]) -> anyhow::Result<Clip> {
 
 fn clip_from_scene(scene: &Scene) -> anyhow::Result<Clip> {
     let frames = sample(scene)?;
-    let kept = keep(&frames);
+    let count = frames.len();
+    let bone_count = scene.bones.len();
 
-    // Bones are depth first, so each bone's children come after it.
-    let mut weights: Vec<Option<f32>> = scene
-        .bones
-        .iter()
-        .map(|bone| bone.is_animated().then_some(1.0))
+    // A held bone's curves are ignored: they're float noise under a moving
+    // parent.
+    let fitted_bones: Vec<usize> = (0..bone_count)
+        .filter(|bone| scene.bones[*bone].is_animated() && !scene.held.contains(bone))
         .collect();
-    for (index, bone) in scene.bones.iter().enumerate().rev() {
-        if let Some(parent) = bone.parent
-            && weights[index].is_some()
-            && weights[parent].is_none()
-        {
-            weights[parent] = Some(0.0);
+    let samples: Vec<Samples> = fitted_bones
+        .iter()
+        .map(|&bone| Samples::new(frames.iter().map(|poses| &poses[bone])))
+        .collect();
+    let fitted = fit::fit(&samples, count);
+
+    // A held bone is keyed in every keyframe.
+    let keyframe_samples: BTreeSet<usize> = [0, count - 1]
+        .into_iter()
+        .chain(fitted.joints.iter().flatten().map(|key| key.0))
+        .collect();
+    let held_keys: Vec<Vec<fit::Key>> = scene
+        .held
+        .iter()
+        .map(|_| {
+            keyframe_samples
+                .iter()
+                .map(|&sample| (sample, Easings::ALL))
+                .collect()
+        })
+        .collect();
+    let easings = fit::pick_easings(&fitted, &held_keys, &samples);
+
+    let index_of: BTreeMap<usize, usize> = keyframe_samples
+        .iter()
+        .enumerate()
+        .map(|(index, &sample)| (sample, index))
+        .collect();
+    let mut keys = vec![vec![None; bone_count]; keyframe_samples.len()];
+    let rest = Pose {
+        translation: [0.0; 3],
+        rotation: math::IDENTITY,
+    };
+    for (&bone, bone_keys) in fitted_bones.iter().chain(&scene.held).zip(&easings) {
+        for &(sample, easing) in bone_keys {
+            let pose = if scene.held.contains(&bone) {
+                rest
+            } else {
+                frames[sample][bone]
+            };
+            keys[index_of[&sample]][bone] = Some((pose, easing));
         }
     }
 
@@ -140,19 +174,19 @@ fn clip_from_scene(scene: &Scene) -> anyhow::Result<Clip> {
         is_looped: scene.is_looped.unwrap_or(false),
         priority: scene.priority.unwrap_or(Priority::Action),
         names: scene.bones.iter().map(|bone| bone.name.clone()).collect(),
-        weights,
         children: scene
             .bones
             .iter()
             .map(|bone| bone.children.clone())
             .collect(),
-        roots: (0..scene.bones.len())
+        roots: (0..bone_count)
             .filter(|&index| scene.bones[index].parent.is_none())
             .collect(),
-        keys: kept
-            .into_iter()
-            .map(|index| (key_time(index + 1, scene.fps), frames[index].clone()))
+        times: keyframe_samples
+            .iter()
+            .map(|&sample| key_time(sample, scene.fps))
             .collect(),
+        keys,
     })
 }
 
@@ -169,9 +203,9 @@ fn frame_tick(frame: usize, fps: f64) -> i64 {
     (frame as f64 * TICKS_PER_SECOND / fps).round() as i64
 }
 
-/// A keyframe's time in seconds from frame 1.
-fn key_time(frame: usize, fps: f64) -> f64 {
-    (frame_tick(frame, fps) - frame_tick(1, fps)) as f64 / TICKS_PER_SECOND
+/// The time in seconds of sample `index`, frame 1 being sample 0.
+fn key_time(index: usize, fps: f64) -> f64 {
+    index as f64 / fps
 }
 
 /// Every bone's pose at every frame from frame 1, frame 0 being the rest.
@@ -208,156 +242,27 @@ fn sample(scene: &Scene) -> anyhow::Result<Vec<Vec<Pose>>> {
         })
         .collect();
 
-    Ok((1..=last_frame as usize)
-        .map(|frame| {
-            let tick = frame_tick(frame, scene.fps) as f64;
-            scene
-                .bones
-                .iter()
-                .zip(&rests)
-                .map(|(bone, (rest_translation, rest_inverse))| {
-                    let translation = bone.translation.sample(tick);
-                    let rotation = local_matrix(bone, &bone.rotation.sample(tick));
-                    Pose {
-                        translation: math::mul_vec(
-                            rest_inverse,
-                            &math::sub(&translation, rest_translation),
-                        ),
-                        rotation: math::mul(rest_inverse, &rotation),
-                    }
-                })
-                .collect()
-        })
-        .collect())
-}
-
-/// A pose with its rotation as a quaternion, to blend and measure.
-#[derive(Clone, Copy)]
-struct Turn {
-    translation: Vec3,
-    rotation: Quat,
-}
-
-impl Turn {
-    fn exact(pose: &Pose) -> Self {
-        Self {
-            translation: pose.translation,
-            rotation: math::quat_from_mat(&pose.rotation),
-        }
-    }
-
-    /// The pose as Roblox reads it back from the float32 CFrame written. The
-    /// quaternion's sign, which decides the way a rotation vector blend turns,
-    /// is the one Roblox finds from those numbers.
-    fn played(pose: &Pose) -> Self {
-        let round = |value: f64| f64::from(value as f32);
-        Self {
-            translation: pose.translation.map(round),
-            rotation: math::quat_from_mat(&pose.rotation.map(|row| row.map(round))),
-        }
-    }
-}
-
-/// How Roblox blends a joint's rotation from one key to the next.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Blend {
-    /// Each key's rotation vector, the second key's quaternion put on the
-    /// first's side, lerped. The angle runs up to 360 degrees.
-    RotationVector,
-    /// The quaternions lerped and normalised, which Roblox does instead for a
-    /// sequence that is all Linear, keys every joint in every keyframe or in
-    /// none, and is evenly spaced.
-    Nlerp,
-}
-
-/// Whether every frame between `first` and `last` is near enough what Roblox
-/// plays between those two keys.
-fn is_near_played(
-    exact: &[Vec<Turn>],
-    played: &[Vec<Turn>],
-    first: usize,
-    last: usize,
-    blend: Blend,
-) -> bool {
-    let span = (last - first) as f64;
-    (0..exact[first].len()).all(|bone| {
-        let from = &played[first][bone];
-        let to = &played[last][bone];
-        let to_rotation = math::same_side(&from.rotation, &to.rotation);
-        let vectors = (blend == Blend::RotationVector).then(|| {
-            (
-                math::rotation_vector(&from.rotation),
-                math::rotation_vector(&to_rotation),
-            )
-        });
-
-        (first + 1..last).all(|middle| {
-            let alpha = (middle - first) as f64 / span;
-            let target = &exact[middle][bone];
-
-            let translation = math::lerp(&from.translation, &to.translation, alpha);
-            if math::length(&math::sub(&translation, &target.translation)) > TRANSLATION_TOLERANCE {
-                return false;
-            }
-
-            let rotation = match vectors {
-                Some((from, to)) => math::from_rotation_vector(&math::lerp(&from, &to, alpha)),
-                None => math::nlerp(&from.rotation, &to_rotation, alpha),
-            };
-            math::angle_between(&rotation, &target.rotation) <= ROTATION_TOLERANCE
-        })
-    })
-}
-
-/// The frames to keep: the first and last, and the fewest between them such
-/// that every dropped frame is near what Roblox plays between the kept ones
-/// either side, by the rotation vector blend.
-fn thin(exact: &[Vec<Turn>], played: &[Vec<Turn>]) -> Vec<usize> {
-    let count = exact.len();
-    let mut kept = vec![0];
-    let mut first = 0;
-
-    while first + 1 < count {
-        let mut last = first + 2;
-        while last < count && is_near_played(exact, played, first, last, Blend::RotationVector) {
-            last += 1;
-        }
-        first = last - 1;
-        kept.push(first);
-    }
-
-    kept
-}
-
-fn is_evenly_spaced(kept: &[usize]) -> bool {
-    kept.windows(2)
-        .all(|pair| pair[1] - pair[0] == kept[1] - kept[0])
-}
-
-/// The frames to keep, thinned against how Roblox plays them. The output is
-/// all Linear and keys every joint in every keyframe or in none, so when the
-/// kept frames are evenly spaced Roblox may blend them by nlerp instead. How
-/// near even float32 times have to be for that isn't known, so evenly spaced
-/// frames must hold by both blends, or every frame is kept.
-fn keep(frames: &[Vec<Pose>]) -> Vec<usize> {
-    let exact: Vec<Vec<Turn>> = frames
-        .iter()
-        .map(|poses| poses.iter().map(Turn::exact).collect())
-        .collect();
-    let played: Vec<Vec<Turn>> = frames
-        .iter()
-        .map(|poses| poses.iter().map(Turn::played).collect())
-        .collect();
-
-    let kept = thin(&exact, &played);
-    let is_near_by_nlerp = || {
-        kept.windows(2)
-            .all(|pair| is_near_played(&exact, &played, pair[0], pair[1], Blend::Nlerp))
+    let poses_at = |tick: f64| -> Vec<Pose> {
+        scene
+            .bones
+            .iter()
+            .zip(&rests)
+            .map(|(bone, (rest_translation, rest_inverse))| {
+                let translation = bone.translation.sample(tick);
+                let rotation = local_matrix(bone, &bone.rotation.sample(tick));
+                Pose {
+                    translation: math::mul_vec(
+                        rest_inverse,
+                        &math::sub(&translation, rest_translation),
+                    ),
+                    rotation: math::mul(rest_inverse, &rotation),
+                }
+            })
+            .collect()
     };
-    if is_evenly_spaced(&kept) && !is_near_by_nlerp() {
-        return (0..frames.len()).collect();
-    }
-    kept
+    Ok((1..=last_frame as usize)
+        .map(|frame| poses_at(frame_tick(frame, scene.fps) as f64))
+        .collect())
 }
 
 fn cframe(pose: &Pose) -> CFrame {
@@ -377,30 +282,30 @@ fn cframe(pose: &Pose) -> CFrame {
     )
 }
 
-/// The pose of `bone` and the poses below it, or `None` for a bone left out.
-fn pose_builder(clip: &Clip, poses: &[Pose], bone: usize) -> Option<InstanceBuilder> {
-    let weight = clip.weights[bone]?;
-    // A bone held only to carry the ones below it isn't animated, so it stays
-    // at rest.
-    let cframe = if weight > 0.0 {
-        cframe(&poses[bone])
-    } else {
-        CFrame::identity()
+/// The pose of `bone` and the poses below it in keyframe `keyframe`, or
+/// `None` when none of them is keyed in it.
+fn pose_builder(clip: &Clip, keyframe: usize, bone: usize) -> Option<InstanceBuilder> {
+    let children: Vec<InstanceBuilder> = clip.children[bone]
+        .iter()
+        .filter_map(|&child| pose_builder(clip, keyframe, child))
+        .collect();
+    let (cframe, weight, easing) = match &clip.keys[keyframe][bone] {
+        Some((pose, easing)) => (cframe(pose), 1.0f32, *easing),
+        // A pose that only carries the ones below it is skipped by its
+        // weight of 0.
+        None if !children.is_empty() => (CFrame::identity(), 0.0, Easing::Linear),
+        None => return None,
     };
+    let (style, direction) = easing.style_and_direction();
 
     Some(
         InstanceBuilder::new("Pose")
             .with_name(clip.names[bone].as_str())
             .with_property("CFrame", cframe)
-            // Linear and In
-            .with_property("EasingStyle", Enum::from_u32(0))
-            .with_property("EasingDirection", Enum::from_u32(0))
+            .with_property("EasingStyle", Enum::from_u32(style))
+            .with_property("EasingDirection", Enum::from_u32(direction))
             .with_property("Weight", weight)
-            .with_children(
-                clip.children[bone]
-                    .iter()
-                    .filter_map(|&child| pose_builder(clip, poses, child)),
-            ),
+            .with_children(children),
     )
 }
 
@@ -409,14 +314,14 @@ fn write_keyframe_sequence(clip: &Clip, name: &str) -> anyhow::Result<Vec<u8>> {
         .with_name(name)
         .with_property("Loop", clip.is_looped)
         .with_property("Priority", Enum::from_u32(clip.priority.value()))
-        .with_children(clip.keys.iter().map(|(time, poses)| {
+        .with_children(clip.times.iter().enumerate().map(|(keyframe, time)| {
             InstanceBuilder::new("Keyframe")
                 .with_name("Keyframe")
                 .with_property("Time", *time as f32)
                 .with_children(
                     clip.roots
                         .iter()
-                        .filter_map(|&root| pose_builder(clip, poses, root)),
+                        .filter_map(|&root| pose_builder(clip, keyframe, root)),
                 )
         }));
 

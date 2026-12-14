@@ -10,6 +10,9 @@ use anyhow::{Context, bail};
 use std::collections::BTreeMap;
 
 pub const TICKS_PER_SECOND: f64 = 46_186_158_000.0;
+/// The highest frame rate read. A clip's keys at a thousandth of a second
+/// land on its frames.
+const MAX_FPS: f64 = 1000.0;
 
 pub struct Scene {
     pub fps: f64,
@@ -17,6 +20,8 @@ pub struct Scene {
     pub bones: Vec<Bone>,
     pub is_looped: Option<bool>,
     pub priority: Option<Priority>,
+    /// The bones `roblox_held` names, by index, sorted.
+    pub held: Vec<usize>,
 }
 
 pub struct Bone {
@@ -168,7 +173,7 @@ fn frame_rate(nodes: &[Node]) -> anyhow::Result<f64> {
         .unwrap_or(0);
 
     // Blender's table. Any other mode, 14 among them, is a custom rate.
-    Ok(match time_mode {
+    let fps = match time_mode {
         1 => 120.0,
         2 => 100.0,
         3 => 60.0,
@@ -186,11 +191,14 @@ fn frame_rate(nodes: &[Node]) -> anyhow::Result<f64> {
         _ => props
             .get(b"CustomFrameRate".as_slice())
             .and_then(|values| values.first()?.as_f64())
-            .filter(|fps| *fps > 0.0)
             .with_context(|| {
                 format!("FBX's TimeMode {time_mode} needs a CustomFrameRate, and it has none")
             })?,
-    })
+    };
+    if !(fps > 0.0 && fps <= MAX_FPS) {
+        bail!("FBX's frame rate {fps} is not above 0 and at most {MAX_FPS}");
+    }
+    Ok(fps)
 }
 
 fn read_curve(node: &Node) -> anyhow::Result<Curve> {
@@ -282,6 +290,29 @@ fn read_priority(property: &Property) -> anyhow::Result<Priority> {
     let name = String::from_utf8_lossy(name);
     Priority::from_name(&name)
         .with_context(|| format!("roblox_priority {name:?} is not an AnimationPriority"))
+}
+
+/// The bones named in `roblox_held`, a comma-separated list.
+fn read_held(property: &Property, bones: &[Bone]) -> anyhow::Result<Vec<usize>> {
+    let names = property
+        .as_bytes()
+        .context("roblox_held must be a string")?;
+    let names = String::from_utf8_lossy(names);
+    let mut held = Vec::new();
+    for name in names
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
+        let index = bones
+            .iter()
+            .position(|bone| bone.name == name)
+            .with_context(|| format!("roblox_held names {name:?}, which is not in the skeleton"))?;
+        held.push(index);
+    }
+    held.sort_unstable();
+    held.dedup();
+    Ok(held)
 }
 
 pub fn read(nodes: &[Node]) -> anyhow::Result<Scene> {
@@ -483,6 +514,7 @@ pub fn read(nodes: &[Node]) -> anyhow::Result<Scene> {
     holders.extend(roots.iter().filter_map(|id| model_parents.get(id)));
     let mut is_looped = None;
     let mut priority = None;
+    let mut held = None;
     for model in holders.iter().filter_map(|id| models.get(id)) {
         if is_looped.is_none()
             && let Some(property) = model.first("roblox_looped")
@@ -494,6 +526,11 @@ pub fn read(nodes: &[Node]) -> anyhow::Result<Scene> {
         {
             priority = Some(read_priority(property)?);
         }
+        if held.is_none()
+            && let Some(property) = model.first("roblox_held")
+        {
+            held = Some(read_held(property, &bones)?);
+        }
     }
 
     Ok(Scene {
@@ -501,5 +538,6 @@ pub fn read(nodes: &[Node]) -> anyhow::Result<Scene> {
         bones,
         is_looped,
         priority,
+        held: held.unwrap_or_default(),
     })
 }
