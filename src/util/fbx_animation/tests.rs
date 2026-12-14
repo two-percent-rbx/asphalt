@@ -2,7 +2,7 @@ use super::*;
 use rbx_dom_weak::{Instance, types::Variant, ustr};
 use scene::{Bone, Channel, Curve};
 use serde_json::Value;
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{fs, path::Path};
 
 /// The FBX keeps float32 values, so poses agree to about this.
 const POSE_TOLERANCE: f64 = 1e-4;
@@ -38,17 +38,18 @@ fn cframe_numbers(variant: &Variant) -> [f64; 12] {
 }
 
 struct DecodedPose {
+    name: String,
     parent: Option<String>,
     weight: f32,
     numbers: [f64; 12],
 }
 
-/// Every pose under `instance`, by name.
+/// Every pose under `instance`, depth first.
 fn collect_poses(
     dom: &WeakDom,
     instance: &Instance,
     parent: Option<&str>,
-    out: &mut BTreeMap<String, DecodedPose>,
+    out: &mut Vec<DecodedPose>,
 ) {
     for child in instance.children() {
         let pose = dom.get_by_ref(*child).unwrap();
@@ -56,15 +57,12 @@ fn collect_poses(
         let Variant::Float32(weight) = *property(pose, "Weight") else {
             panic!("{}'s Weight is not a float", pose.name);
         };
-        let previous = out.insert(
-            pose.name.clone(),
-            DecodedPose {
-                parent: parent.map(str::to_owned),
-                weight,
-                numbers: cframe_numbers(property(pose, "CFrame")),
-            },
-        );
-        assert!(previous.is_none(), "Two poses named {}", pose.name);
+        out.push(DecodedPose {
+            name: pose.name.clone(),
+            parent: parent.map(str::to_owned),
+            weight,
+            numbers: cframe_numbers(property(pose, "CFrame")),
+        });
         collect_poses(dom, pose, Some(&pose.name), out);
     }
 }
@@ -85,10 +83,12 @@ fn prime_matches_expected_poses() {
         property(sequence, "Priority"),
         &Variant::Enum(Enum::from_u32(2))
     );
-    assert_eq!(
-        property(sequence, "AuthoredHipHeight"),
-        &Variant::Float32(2.0)
+    assert!(
+        !sequence.properties.contains_key(&ustr("AuthoredHipHeight")),
+        "AuthoredHipHeight is left at Roblox's default"
     );
+
+    let expected_bones = expected["bones"].as_array().unwrap();
 
     let expected_keys = expected["keys"].as_array().unwrap();
     assert_eq!(sequence.children().len(), expected_keys.len());
@@ -104,27 +104,31 @@ fn prime_matches_expected_poses() {
             &Variant::Float32(expected_time as f32)
         );
 
-        let mut poses = BTreeMap::new();
+        let mut poses = Vec::new();
         collect_poses(&dom, keyframe, None, &mut poses);
 
         let expected_poses = expected_key["poses"].as_object().unwrap();
-        // A bone the expected poses leave out may only be in the tree to
-        // carry an animated bone below it.
-        for (bone, pose) in &poses {
-            if !expected_poses.contains_key(bone) {
-                assert_eq!(pose.weight, 0.0, "{bone} is animated, but not expected");
-            }
-        }
+        assert_eq!(
+            poses.len(),
+            expected_bones.len(),
+            "Poses at {expected_time}"
+        );
 
-        for (bone, expected_pose) in expected_poses {
-            let pose = poses
-                .get(bone)
-                .unwrap_or_else(|| panic!("No pose for {bone} at {expected_time}"));
+        for (pose, expected_bone) in poses.iter().zip(expected_bones) {
+            let bone = &pose.name;
+            assert_eq!(bone, expected_bone["name"].as_str().unwrap());
             assert_eq!(
                 pose.parent.as_deref(),
-                expected["parents"][bone].as_str(),
+                expected_bone["parent"].as_str(),
                 "{bone}'s parent"
             );
+            assert_eq!(
+                f64::from(pose.weight),
+                expected_bone["weight"].as_f64().unwrap(),
+                "{bone}'s weight"
+            );
+
+            let expected_pose = &expected_poses[bone.as_str()];
             let numbers = &pose.numbers;
 
             for (index, expected_number) in expected_pose.as_array().unwrap().iter().enumerate() {
@@ -197,7 +201,7 @@ fn bone(name: &str, parent: Option<usize>, children: Vec<usize>, x: Option<Curve
 
 /// Root, with Middle (holding Animated) and Still under it. Animated moves
 /// along X from frame 0 (rest) to frame 3.
-fn test_scene(take_start: Option<i64>) -> Scene {
+fn test_scene() -> Scene {
     let moves = curve(&[(0, 0.0), (1, 1.0), (2, 2.0), (3, 4.0)]);
     Scene {
         fps: 60.0,
@@ -207,7 +211,6 @@ fn test_scene(take_start: Option<i64>) -> Scene {
             bone("Animated", Some(1), Vec::new(), Some(moves)),
             bone("Still", Some(0), Vec::new(), None),
         ],
-        take_start,
         is_looped: None,
         priority: None,
     }
@@ -215,13 +218,13 @@ fn test_scene(take_start: Option<i64>) -> Scene {
 
 #[test]
 fn unanimated_bones_carry_weight_zero_or_are_left_out() {
-    let clip = clip_from_scene(&test_scene(None)).unwrap();
+    let clip = clip_from_scene(&test_scene()).unwrap();
     assert_eq!(clip.weights, vec![Some(0.0), Some(0.0), Some(1.0), None]);
 }
 
 #[test]
 fn frame_zero_is_never_converted() {
-    let clip = clip_from_scene(&test_scene(None)).unwrap();
+    let clip = clip_from_scene(&test_scene()).unwrap();
     let frames: Vec<f64> = clip
         .keys
         .iter()
@@ -229,17 +232,6 @@ fn frame_zero_is_never_converted() {
         .collect();
     // Frames 1, 2 and 3; 2 is kept since 1 to 3 bends.
     assert_eq!(frames, vec![1.0, 2.0, 4.0]);
-    assert_eq!(key_time(clip.keys[0].0, clip.fps), 0.0);
-}
-
-#[test]
-fn clip_starts_at_the_take_start() {
-    let ticks_per_frame = (TICKS_PER_SECOND / 60.0) as i64;
-    let clip = clip_from_scene(&test_scene(Some(2 * ticks_per_frame))).unwrap();
-    let frames: Vec<f64> = clip
-        .keys
-        .iter()
-        .map(|(_, poses)| poses[2].translation[0])
-        .collect();
-    assert_eq!(frames, vec![2.0, 4.0]);
+    let times: Vec<f64> = clip.keys.iter().map(|(time, _)| *time).collect();
+    assert_eq!(times, vec![0.0, 0.0167, 0.0333]);
 }

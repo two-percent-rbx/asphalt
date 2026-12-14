@@ -200,11 +200,10 @@ fbx_animations = "assets/animations/**/*.fbx"
 The conversion knows nothing about the rig. Each bone (`LimbNode`) becomes a `Pose` with the bone's name, nested as the bones are, and each pose is the bone's motion against its own rest. So the bones have to be built to the Roblox convention: named after the parts their joint moves (`LowerTorso`, `LeftUpperArm`), with each bone's rest frame its Motor6D's frame, as the Roblox Blender rig plugin builds them.
 
 -	Only binary FBX, version 7100 to 7700, is read.
--	**Frame 0 is the rest.** The bones' rest is the pose the file was exported in, so export it with the scene on frame 0 and the skeleton at rest there. Frame 0 is never part of the animation, which starts at the take's start, or at the first key after frame 0.
--	**Bones without animation curves aren't animated.** They're left out, apart from a bone an animated bone below it needs in the chain, which gets a pose of weight 0.
+-	**Frame 0 is the rest.** The bones' rest is the pose the file was exported in, so export it with the scene on frame 0 and the skeleton at rest there. The animation is frames 1 and on, up to the last key; frame 0 is never part of it.
+-	**Bones without animation curves aren't animated.** They're left out, apart from a bone an animated bone below it needs in the chain, which gets an identity pose of weight 0 so a lower-priority animation shows through. An upper-body clip leaves the legs unkeyed. From Blender, export with "All Bones" off and "Simplify" above 0 (say `0.000001`), as at 0 it writes curves for every bone.
 -	Every frame is sampled, and then frames that are within 0.004 studs and 0.006 radians of a blend of their neighbours are dropped.
 -	Bake the animation (Blender's "Bake Animation"), as cubic keys are read as linear.
--	The sequence's `AuthoredHipHeight` is 2, as R15 sequences have.
 
 The clip's settings come from custom properties on a root bone or the node above it (in Blender, the armature object, exported with "Custom Properties" ticked):
 

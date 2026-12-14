@@ -15,8 +15,6 @@ pub struct Scene {
     pub fps: f64,
     /// Depth first, roots and each bone's children sorted by name.
     pub bones: Vec<Bone>,
-    /// The take's start, in ticks, when the file gives one.
-    pub take_start: Option<i64>,
     pub is_looped: Option<bool>,
     pub priority: Option<Priority>,
 }
@@ -156,28 +154,29 @@ fn frame_rate(nodes: &[Node]) -> anyhow::Result<f64> {
         .and_then(|values| values.first()?.as_i64())
         .unwrap_or(0);
 
+    // Blender's table. Any other mode, 14 among them, is a custom rate.
     Ok(match time_mode {
-        0 | 6 | 7 => 30.0,
         1 => 120.0,
         2 => 100.0,
         3 => 60.0,
         4 => 50.0,
         5 => 48.0,
-        8 | 9 => 29.97,
+        6 | 7 => 30.0,
+        8 | 9 => 30.0 / 1.001,
         10 => 25.0,
         11 => 24.0,
-        12 => 1000.0,
-        13 => 23.976,
-        14 => props
+        13 => 24.0 / 1.001,
+        15 => 96.0,
+        16 => 72.0,
+        17 => 60.0 / 1.001,
+        18 => 120.0 / 1.001,
+        _ => props
             .get(b"CustomFrameRate".as_slice())
             .and_then(|values| values.first()?.as_f64())
             .filter(|fps| *fps > 0.0)
-            .context("FBX has a custom frame rate but no CustomFrameRate")?,
-        15 => 96.0,
-        16 => 72.0,
-        17 => 59.94,
-        18 => 119.88,
-        other => bail!("Unknown FBX TimeMode {other}"),
+            .with_context(|| {
+                format!("FBX's TimeMode {time_mode} needs a CustomFrameRate, and it has none")
+            })?,
     })
 }
 
@@ -237,7 +236,8 @@ fn read_curve(node: &Node) -> anyhow::Result<Curve> {
 
 fn rotation_order(value: Option<i64>) -> anyhow::Result<[usize; 3]> {
     Ok(match value.unwrap_or(0) {
-        0 => [0, 1, 2],
+        // 6 is spherical, read as XYZ
+        0 | 6 => [0, 1, 2],
         1 => [0, 2, 1],
         2 => [1, 2, 0],
         3 => [1, 0, 2],
@@ -279,7 +279,6 @@ pub fn read(nodes: &[Node]) -> anyhow::Result<Scene> {
         .find(|node| node.name == "Objects")
         .context("FBX has no Objects")?;
 
-    let mut take_start = None;
     let mut models = BTreeMap::new();
     let mut curve_nodes = BTreeSet::new();
     let mut curves = BTreeMap::new();
@@ -306,12 +305,6 @@ pub fn read(nodes: &[Node]) -> anyhow::Result<Scene> {
                         props: properties70(node),
                     },
                 );
-            }
-            "AnimationStack" if take_start.is_none() => {
-                let props = properties70(node);
-                take_start = ["LocalStart", "ReferenceStart"]
-                    .iter()
-                    .find_map(|name| props.get(name.as_bytes())?.first()?.as_i64());
             }
             "AnimationCurveNode" => {
                 curve_nodes.insert(object_id(node)?);
@@ -383,17 +376,7 @@ pub fn read(nodes: &[Node]) -> anyhow::Result<Scene> {
         }
     }
 
-    let end_leaves: BTreeSet<i64> = models
-        .iter()
-        .filter(|(id, model)| {
-            model.is_bone
-                && model.name.ends_with("_end")
-                && !bone_children.contains_key(&Some(**id))
-        })
-        .map(|(id, _)| *id)
-        .collect();
     for children in bone_children.values_mut() {
-        children.retain(|id| !end_leaves.contains(id));
         children.sort_by(|a, b| models[a].name.as_bytes().cmp(models[b].name.as_bytes()));
     }
 
@@ -489,22 +472,9 @@ pub fn read(nodes: &[Node]) -> anyhow::Result<Scene> {
         }
     }
 
-    let take_start = take_start.or_else(|| {
-        let take = nodes
-            .iter()
-            .find(|node| node.name == "Takes")?
-            .child("Take")?;
-        take.child("LocalTime")
-            .or_else(|| take.child("ReferenceTime"))?
-            .props
-            .first()?
-            .as_i64()
-    });
-
     Ok(Scene {
         fps,
         bones,
-        take_start,
         is_looped,
         priority,
     })

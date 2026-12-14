@@ -6,13 +6,11 @@
 //! transform against its own rest, `N_rest^-1 * N(t)`. The rest is the bones'
 //! static `Lcl` values, which is the pose the scene was in when the file was
 //! exported, so a file has to be exported on frame 0 with the skeleton at rest.
-//!
-//! Frame 0 holds the rest and is never converted: the clip starts at the
-//! take's start, or at the first key after frame 0 when the take starts on 0.
+//! Frame 0 is never converted: the clip is frames 1 and on, up to the last key.
 //!
 //! A bone with no animation curves isn't animated. It's left out, unless an
-//! animated bone below it needs it in the chain, where it's a pose of weight 0
-//! so that a lower-priority animation shows through.
+//! animated bone below it needs it in the chain, where it's an identity pose of
+//! weight 0 so that a lower-priority animation shows through.
 //!
 //! The clip's settings are read from custom properties on a root bone or the
 //! node above it (Blender's armature object):
@@ -40,8 +38,6 @@ use scene::{Interpolation, Scene, TICKS_PER_SECOND};
 const TRANSLATION_TOLERANCE: f64 = 0.004;
 /// The same for rotation, in radians.
 const ROTATION_TOLERANCE: f64 = 0.006;
-/// What R15 KeyframeSequences hold.
-const AUTHORED_HIP_HEIGHT: f32 = 2.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Priority {
@@ -96,7 +92,6 @@ struct Pose {
 }
 
 struct Clip {
-    fps: f64,
     is_looped: bool,
     priority: Priority,
     names: Vec<String>,
@@ -104,8 +99,8 @@ struct Clip {
     weights: Vec<Option<f32>>,
     children: Vec<Vec<usize>>,
     roots: Vec<usize>,
-    /// The kept frames' indices, and every bone's pose at each.
-    keys: Vec<(usize, Vec<Pose>)>,
+    /// The kept frames' times in seconds, and every bone's pose at each.
+    keys: Vec<(f64, Vec<Pose>)>,
 }
 
 /// Converts the FBX in `data` into a `.rbxm` holding one KeyframeSequence
@@ -140,7 +135,6 @@ fn clip_from_scene(scene: &Scene) -> anyhow::Result<Clip> {
     }
 
     Ok(Clip {
-        fps: scene.fps,
         is_looped: scene.is_looped.unwrap_or(false),
         priority: scene.priority.unwrap_or(Priority::Action),
         names: scene.bones.iter().map(|bone| bone.name.clone()).collect(),
@@ -155,7 +149,7 @@ fn clip_from_scene(scene: &Scene) -> anyhow::Result<Clip> {
             .collect(),
         keys: kept
             .into_iter()
-            .map(|frame| (frame, frames[frame].clone()))
+            .map(|index| (key_time(index + 1, scene.fps), frames[index].clone()))
             .collect(),
     })
 }
@@ -168,7 +162,18 @@ fn local_matrix(bone: &scene::Bone, rotation: &Vec3) -> Mat3 {
     }
 }
 
-/// Every bone's pose at every frame.
+/// Frame `frame`'s time in ticks.
+fn frame_tick(frame: usize, fps: f64) -> i64 {
+    (frame as f64 * TICKS_PER_SECOND / fps).round() as i64
+}
+
+/// A keyframe's time in seconds from frame 1, to four places.
+fn key_time(frame: usize, fps: f64) -> f64 {
+    let seconds = (frame_tick(frame, fps) - frame_tick(1, fps)) as f64 / TICKS_PER_SECOND;
+    (seconds * 10_000.0).round() / 10_000.0
+}
+
+/// Every bone's pose at every frame from frame 1, frame 0 being the rest.
 fn sample(scene: &Scene) -> anyhow::Result<Vec<Vec<Pose>>> {
     let curves = || {
         scene.bones.iter().flat_map(|bone| {
@@ -184,23 +189,14 @@ fn sample(scene: &Scene) -> anyhow::Result<Vec<Vec<Pose>>> {
         .map(|curve| *curve.times.last().unwrap())
         .max()
         .context("FBX has a skeleton but no animation")?;
-    let start = match scene.take_start.filter(|&start| start > 0) {
-        Some(start) => start,
-        None => curves()
-            .filter_map(|curve| curve.times.iter().copied().find(|&time| time > 0))
-            .min()
-            .context("FBX has no keys after frame 0, which holds the rest")?,
-    };
-    if start > end {
-        bail!("FBX's animation starts after its last key");
+    let last_frame = (end as f64 * scene.fps / TICKS_PER_SECOND).round();
+    if last_frame < 1.0 {
+        bail!("FBX has no keys after frame 0, which holds the rest");
     }
 
     if curves().any(|curve| curve.interpolations.contains(&Interpolation::Cubic)) {
         warn!("FBX has cubic keys, which are read as linear; bake the animation to keep its shape");
     }
-
-    let ticks_per_frame = TICKS_PER_SECOND / scene.fps;
-    let count = ((end - start) as f64 / ticks_per_frame).round() as usize + 1;
 
     let rests: Vec<(Vec3, Mat3)> = scene
         .bones
@@ -211,9 +207,9 @@ fn sample(scene: &Scene) -> anyhow::Result<Vec<Vec<Pose>>> {
         })
         .collect();
 
-    Ok((0..count)
+    Ok((1..=last_frame as usize)
         .map(|frame| {
-            let tick = start as f64 + frame as f64 * ticks_per_frame;
+            let tick = frame_tick(frame, scene.fps) as f64;
             scene
                 .bones
                 .iter()
@@ -325,21 +321,15 @@ fn pose_builder(clip: &Clip, poses: &[Pose], bone: usize) -> Option<InstanceBuil
     )
 }
 
-/// A keyframe's time in seconds, to four places.
-fn key_time(frame: usize, fps: f64) -> f64 {
-    (frame as f64 / fps * 10_000.0).round() / 10_000.0
-}
-
 fn write_keyframe_sequence(clip: &Clip, name: &str) -> anyhow::Result<Vec<u8>> {
     let sequence = InstanceBuilder::new("KeyframeSequence")
         .with_name(name)
         .with_property("Loop", clip.is_looped)
         .with_property("Priority", Enum::from_u32(clip.priority.value()))
-        .with_property("AuthoredHipHeight", AUTHORED_HIP_HEIGHT)
-        .with_children(clip.keys.iter().map(|(frame, poses)| {
+        .with_children(clip.keys.iter().map(|(time, poses)| {
             InstanceBuilder::new("Keyframe")
                 .with_name("Keyframe")
-                .with_property("Time", key_time(*frame, clip.fps) as f32)
+                .with_property("Time", *time as f32)
                 .with_children(
                     clip.roots
                         .iter()
