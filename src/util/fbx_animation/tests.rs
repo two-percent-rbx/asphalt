@@ -1407,6 +1407,81 @@ fn a_held_bone_is_identity_in_every_keyframe_over_its_curves() {
     assert_eq!(playback.keys["Still"].len(), 3);
 }
 
+/// Lower turns and Arm, two bones below it, is keyed. Upper, between them,
+/// has the curves a bake gives a bone under one that moves: its rest but for
+/// float noise, 0.0000001 studs and 0.0000017 degrees.
+fn noise_scene() -> Scene {
+    let noise = |values: [f32; 2]| {
+        let frames = [0, 1, 2, 3, 4, 5, 6].map(|frame| (frame, values[frame as usize % 2]));
+        Axis::Curve(curve(&frames))
+    };
+    let mut lower = bone("Lower", Some(0), vec![2], None);
+    lower.rotation.axes[0] = Axis::Curve(curve(&[(0, 0.0), (1, 0.0), (6, 90.0)]));
+    let mut upper = bone("Upper", Some(1), vec![3], None);
+    upper.translation.value = [0.0, 0.4000001, 0.0];
+    upper.translation.axes[1] = noise([0.4000001, 0.4000002]);
+    upper.rotation.axes[0] = noise([0.0000017, -0.0000017]);
+    let mut arm = bone("Arm", Some(2), Vec::new(), None);
+    arm.rotation.axes[0] = Axis::Curve(curve(&[(0, 0.0), (1, 0.0), (2, 30.0), (6, 30.0)]));
+    Scene {
+        fps: 60.0,
+        bones: vec![bone("Root", None, vec![1], None), lower, upper, arm],
+        is_looped: None,
+        priority: None,
+        held: Vec::new(),
+    }
+}
+
+#[test]
+fn a_bone_whose_curves_are_only_float_noise_is_not_keyed() {
+    let scene = noise_scene();
+    assert!(scene.bones[2].is_animated());
+    let (playback, keyframes) = written(&scene);
+    assert!(playback.keys["Upper"].is_empty());
+    let weight_of = |poses: &[(&str, f32)], name: &str| {
+        let pose = poses.iter().find(|pose| pose.0 == name);
+        pose.map(|pose| pose.1)
+    };
+    // Lower and Arm are each keyed at the first and the last keyframe, and
+    // Arm at the one between. Upper only carries Arm.
+    let keyed: Vec<[Option<f32>; 3]> = weights(&keyframes)
+        .iter()
+        .map(|poses| ["Lower", "Upper", "Arm"].map(|name| weight_of(poses, name)))
+        .collect();
+    assert_eq!(
+        keyed,
+        [
+            [Some(1.0), Some(0.0), Some(1.0)],
+            [Some(0.0), Some(0.0), Some(1.0)],
+            [Some(1.0), Some(0.0), Some(1.0)],
+        ]
+    );
+
+    // Named in `roblox_held`, it is keyed at its rest.
+    let held = Scene {
+        held: vec![2],
+        ..noise_scene()
+    };
+    let (playback, keyframes) = written(&held);
+    assert_eq!(playback.keys["Upper"].len(), keyframes.len());
+    for poses in weights(&keyframes) {
+        assert_eq!(weight_of(&poses, "Upper"), Some(1.0));
+    }
+}
+
+#[test]
+fn rejects_a_clip_that_leaves_every_bone_at_its_rest() {
+    let mut scene = noise_scene();
+    for bone in [1, 3] {
+        scene.bones[bone].rotation.axes[0] = Axis::Held(0.0);
+    }
+    let error = clip_from_scene(&scene).err().unwrap();
+    assert!(error.to_string().contains("at its rest"), "{error}");
+
+    scene.held = vec![2];
+    assert!(clip_from_scene(&scene).is_ok_and(|clip| clip.times.len() == 2));
+}
+
 fn node(name: &str, props: Vec<Property>, children: Vec<Node>) -> Node {
     Node {
         name: name.to_string(),

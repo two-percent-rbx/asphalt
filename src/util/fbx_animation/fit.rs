@@ -396,6 +396,15 @@ impl Samples {
         }
     }
 
+    /// Whether the joint is at its rest at every sample, within float noise.
+    pub fn is_at_rest(&self) -> bool {
+        const REST: Turn = Turn {
+            translation: [0.0; 3],
+            rotation: math::NO_TURN,
+        };
+        self.exact.iter().all(|turn| turn.is_near(&REST, NOISE))
+    }
+
     /// Whether every pose can be written: one too far for a float32 can't.
     pub fn is_finite(&self) -> bool {
         self.played

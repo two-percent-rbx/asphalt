@@ -12,7 +12,9 @@
 //! frame (see `fit`), and a keyframe is written at each frame some bone has a
 //! key on, `Time` the nearest float32 to its time from frame 1. A bone is
 //! posed only in its own keyframes. A bone with no animation curves isn't
-//! animated. Where an animated bone below a bone needs it in the chain, the
+//! animated, and neither is one whose curves leave it at its rest at every
+//! frame, within float noise: a bake gives such curves to a bone under one
+//! that moves. Where an animated bone below a bone needs it in the chain, the
 //! bone is an identity pose of weight 0, which Roblox skips, so that a
 //! lower-priority animation shows through.
 //!
@@ -135,21 +137,33 @@ fn clip_from_scene(scene: &Scene) -> anyhow::Result<Clip> {
 
     // A held bone's curves are ignored: they're float noise under a moving
     // parent.
-    let fitted_bones: Vec<usize> = (0..bone_count)
+    let animated: Vec<usize> = (0..bone_count)
         .filter(|bone| scene.bones[*bone].is_animated() && !scene.held.contains(bone))
         .collect();
-    let poses = count.saturating_mul(fitted_bones.len() + scene.held.len());
+    let poses = count.saturating_mul(animated.len() + scene.held.len());
     if poses > MAX_POSES {
         bail!(
             "FBX's animation is {count} frames of {} bones, {poses} poses, and at most {MAX_POSES} \
              are converted; shorten it or lower its frame rate",
-            fitted_bones.len() + scene.held.len()
+            animated.len() + scene.held.len()
         );
     }
-    let samples: Vec<Samples> = fitted_bones
-        .iter()
-        .map(|&bone| Samples::new((0..count).map(|sample| sampler.pose(bone, sample))))
-        .collect();
+    // So are the curves of a bone they leave at its rest, which is then
+    // keyed only if `roblox_held` names it.
+    let (fitted_bones, samples): (Vec<usize>, Vec<Samples>) = animated
+        .into_iter()
+        .map(|bone| {
+            let poses = (0..count).map(|sample| sampler.pose(bone, sample));
+            (bone, Samples::new(poses))
+        })
+        .filter(|(_, samples)| !samples.is_at_rest())
+        .unzip();
+    if fitted_bones.is_empty() && scene.held.is_empty() {
+        bail!(
+            "FBX's animation leaves every bone at its rest; name the bones to key there in \
+             roblox_held"
+        );
+    }
     for (&bone, samples) in fitted_bones.iter().zip(&samples) {
         if !samples.is_finite() {
             bail!(
