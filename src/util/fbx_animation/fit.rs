@@ -260,7 +260,10 @@ fn on_grid(rotation: &Mat3, axis: &Vec3) -> Vec<Mat3> {
 /// each time it was written again, and a hold's two keys apart. A rotation
 /// past a quarter turn that isn't read within float noise is written as the
 /// nearest of the ones Roblox reads the same when written again: a few on a
-/// grid (`on_grid`), and the half turn about its axis.
+/// grid (`on_grid`), and the half turn about its axis. One that is read
+/// within float noise keeps its stepped diagonal. Now and then, what Roblox
+/// reads of such a key isn't read within float noise in its turn, and it
+/// goes on the grid the next time it's written.
 ///
 /// A sequence for the fast path (`Blend::Nlerp`) keeps the entries off the
 /// diagonal as they are. That path reads the matrix's quaternion, which
@@ -1856,28 +1859,46 @@ mod tests {
     fn a_key_roblox_read_is_read_the_same_when_written_again() {
         // Where the angle is read coarsely, and at half a turn, where the
         // axis is read from the diagonal. Then up to half a turn, where the
-        // axis is read coarsely and the key is read within float noise.
+        // axis is read coarsely and the key is read within float noise. A
+        // key in a few thousand there moves further, once, as far as the
+        // grid's axes are apart: its first write was read within float
+        // noise, and what was read of it isn't in turn, so it goes on the
+        // grid.
+        let near = NOISE.rotation + SLACK.rotation;
         let bands = [
-            (0.01, 0.2, 0.000001),
-            (0.2, 5.0, 0.000001),
-            (180.0, 180.0, 0.000001),
-            (170.0, 179.5, NOISE.rotation),
-            (179.5, 179.99, NOISE.rotation),
-            (179.99, 180.0, NOISE.rotation),
+            (0.01, 0.2, 0.000001, 0.000001),
+            (0.2, 5.0, 0.000001, 0.000001),
+            (180.0, 180.0, 0.000001, 0.000001),
+            (170.0, 179.5, near, 0.00005),
+            (179.5, 179.99, near, 0.00005),
+            (179.99, 180.0, near, 0.00005),
         ];
-        for (low, high, near) in bands {
+        let apart = |one: &Vec3, other: &Vec3| {
+            math::angle_between(
+                &math::from_rotation_vector(one),
+                &math::from_rotation_vector(other),
+            )
+        };
+        let read_again =
+            |read: &Vec3| math::axis_angle(&written(&matrix(read), Blend::RotationVector));
+        for (low, high, near, farthest) in bands {
+            let mut strays = 0;
             for rotation in turns(low, high) {
                 let read = math::axis_angle(&written(&rotation, Blend::RotationVector));
-                let again = math::axis_angle(&written(&matrix(&read), Blend::RotationVector));
-                let apart = math::angle_between(
-                    &math::from_rotation_vector(&read),
-                    &math::from_rotation_vector(&again),
-                );
+                let again = read_again(&read);
+                let moved = apart(&read, &again);
                 assert!(
-                    apart <= near,
-                    "{read:?} is read as {again:?}, {apart} radians off"
+                    moved <= farthest,
+                    "{read:?} is read as {again:?}, {moved} radians off"
+                );
+                strays += usize::from(moved > near);
+                let settled = apart(&again, &read_again(&again));
+                assert!(
+                    settled <= near,
+                    "{again:?} is read {settled} radians off the third time"
                 );
             }
+            assert!(strays <= 3, "{strays} keys from {low} to {high} degrees");
         }
     }
 
