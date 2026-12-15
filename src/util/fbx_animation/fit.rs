@@ -616,9 +616,9 @@ struct Search<'a> {
 /// An end weighed against the others from the same key.
 struct Candidate {
     end: Key,
-    /// How far the segment after it reaches, and how many other joints are
-    /// keyed at it.
-    rank: (usize, usize),
+    /// How far the segment after it reaches, whether it's that far itself,
+    /// and how many other joints are keyed at it.
+    rank: (usize, bool, usize),
     /// The farthest end from it within float noise, when it isn't the last
     /// sample.
     after: Option<Key>,
@@ -680,9 +680,15 @@ impl<'a> Search<'a> {
     }
 
     /// Of the ends from `first` within float noise, the one the segment after
-    /// it reaches farthest from, then the one `shared` has the most other
-    /// joints keyed at, then the one whose two segments play nearest the
-    /// samples, and of ends alike in all three the nearest to `first`.
+    /// it reaches farthest from, then the one that is that far itself, then
+    /// the one `shared` has the most other joints keyed at, then the one whose
+    /// two segments play nearest the samples, and of ends alike in all four
+    /// the nearest to `first`.
+    ///
+    /// An end no segment goes on from, as when the next key is a frame later,
+    /// is as far as an earlier end reaches with a second segment. It's taken
+    /// first: it gets there with a key less, and which of the two plays
+    /// nearer the samples is only float noise.
     fn best_exact(&mut self, first: usize, shared: &BTreeMap<usize, usize>) -> Option<Key> {
         let count = self.samples.exact.len();
         let mut best: Option<Candidate> = None;
@@ -697,7 +703,7 @@ impl<'a> Search<'a> {
             };
             let mut candidate = Candidate {
                 end,
-                rank: (reach, shared_count),
+                rank: (reach, after.is_none(), shared_count),
                 after,
                 nearness: None,
             };
@@ -796,13 +802,14 @@ struct Evidence {
 /// A joint's keys on Roblox's normal path. From each key the next is one that
 /// some easing reaches within float noise. Of those, it's the one the segment
 /// after it reaches farthest from, then the one whose two segments play
-/// nearest the samples. A joint still before a key, which eases out of it
-/// slowly, fits a sample or two past it within float noise, and the segment
-/// after doesn't; a joint that hardly moves fits past its key too, but less
-/// near. Of ends alike so far, the one where `shared` has the most other
-/// joints keyed is taken first. A joint that hardly moves up to the end
-/// taken stops instead at the first sample where other joints have keys, if
-/// it can, so it keys where the rest do.
+/// nearest the samples (`Search::best_exact` has the whole order). A joint
+/// still before a key, which eases out of it slowly, fits a sample or two
+/// past it within float noise, and the segment after doesn't; a joint that
+/// hardly moves fits past its key too, but less near. Of ends alike in
+/// reach, the one where `shared` has the most other joints keyed is taken
+/// first. A joint that hardly moves up to the end taken stops instead at the
+/// first sample where other joints have keys, if it can, so it keys where
+/// the rest do.
 ///
 /// Failing that, the clip's `origin` decides. In a clip from curves, an end
 /// within float noise is also passed over for one within the tolerance that
@@ -1345,18 +1352,21 @@ mod tests {
                             let error = noise_error(samples, first, last, easings);
                             let after = ends(samples, last, NOISE).next();
                             let score = match after {
-                                _ if last + 1 == count => (count, shared_count, -error),
+                                _ if last + 1 == count => (count, true, shared_count, -error),
                                 Some((reach, after)) => (
                                     reach,
+                                    false,
                                     shared_count,
                                     -error - noise_error(samples, last, reach, after),
                                 ),
-                                None => (last, shared_count, -error),
+                                None => (last, true, shared_count, -error),
                             };
                             ((last, easings), score)
                         })
                         .max_by(|(_, a), (_, b)| {
-                            a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.total_cmp(&b.2))
+                            (a.0, a.1, a.2)
+                                .cmp(&(b.0, b.1, b.2))
+                                .then(a.3.total_cmp(&b.3))
                         })
                         .map(|(end, _)| end);
                     assert_eq!(
@@ -1384,6 +1394,63 @@ mod tests {
             "{at:?}"
         );
         assert_eq!((at[0], at[3]), (0, 3 * MAX_SPAN - 1));
+    }
+
+    /// A joint that turns `rate` degrees a sample up to a key at sample 10,
+    /// with `bend` degrees more at sample 7 and less of it either side, turns
+    /// `jump` degrees more by a key a frame later, and holds.
+    fn turning(rate: f64, bend: f64, jump: f64) -> Samples {
+        joint(20, |sample| {
+            let time = sample.min(10) as f64;
+            let bent = if sample <= 7 {
+                time / 7.0
+            } else {
+                (10.0 - time) / 3.0
+            };
+            let jumped = if sample > 10 { jump } else { 0.0 };
+            (
+                [0.0; 3],
+                [30.0 + rate * time + bend * bent + jumped, 0.0, 0.0],
+            )
+        })
+    }
+
+    /// A bend of 0.6 of float noise: one segment to sample 10 is within float
+    /// noise, and two that meet at sample 7 are nearer.
+    const BEND: f64 = 0.00017;
+
+    #[test]
+    fn an_end_the_next_key_is_a_frame_after_is_taken_over_one_that_reaches_it() {
+        let samples = turning(1.0, BEND, 50.0);
+        let fits = fitting(&samples, 0, 10, NOISE, 0);
+        assert_eq!(fits, Easings::like(Easing::Linear));
+        assert!(noise_error(&samples, 0, 10, fits) > 0.5);
+        assert!(
+            noise_error(&samples, 0, 7, fits) + noise_error(&samples, 7, 10, fits) < 0.1,
+            "the two segments are no nearer than the one"
+        );
+
+        let (keys, _) = fit_joint(
+            &mut Search::new(&samples),
+            &BTreeMap::new(),
+            Origin::Unknown,
+        );
+        let at: Vec<usize> = keys.iter().map(|key| key.0).collect();
+        assert_eq!(at, [0, 10, 11, 19]);
+    }
+
+    /// The first joint moves far enough for a key to count only up to its
+    /// bend. Keyed there, it would draw the second joint to that sample, and
+    /// be drawn itself to the second's key at sample 10.
+    #[test]
+    fn joints_don_t_follow_one_to_a_key_it_doesn_t_keep() {
+        let joints = [turning(0.06, BEND, 0.2), turning(1.0, 0.0, 50.0)];
+        let fitted = fit(&joints, 20);
+        assert!(!fitted.is_fast_path);
+        for (index, keys) in fitted.joints.iter().enumerate() {
+            let at: Vec<usize> = keys.iter().map(|key| key.0).collect();
+            assert_eq!(at, [0, 10, 11, 19], "joint {index}");
+        }
     }
 
     #[test]
