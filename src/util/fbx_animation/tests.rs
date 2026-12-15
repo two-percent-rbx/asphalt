@@ -1447,31 +1447,98 @@ fn a_bake_is_keyed_for_the_fast_path_beside_joints_the_normal_path_thins() {
 }
 
 #[test]
-fn a_clip_with_a_frame_that_needs_no_key_stays_on_the_normal_path() {
-    // The same Fist with one frame moved onto the straight turn from the
-    // frame before it to the frame after, 0.004 degrees from its middle. Keys
-    // at those two play it within the tolerance, so the normal path needs a
-    // keyframe at 239 frames of 240, and those aren't the fast path's.
-    let turning = turning(0.6);
-    let turn = |sample: f64| {
-        let (translation, rotation) = turning(sample);
-        fit::Turn {
-            translation,
-            rotation,
-        }
-    };
-    let straight = fit::Segment::new(&turn(100.0), &turn(102.0), fit::Blend::RotationVector);
-    let scene = baked_scene(60.0, 240, |sample| {
-        let turn = if sample == 101.0 {
-            straight.at(0.50025)
-        } else {
-            turn(sample)
+fn a_bake_stays_on_the_fast_path_while_its_fast_joint_pauses() {
+    // The same Fist, held for `pause` frames from frame 100, where the normal
+    // path needs no key of it. The two paths play 42 of its steps apart at
+    // the lesser `scale` and 207 at the greater.
+    for (scale, pause) in [(0.25, 2), (0.25, 40), (0.6, 2), (0.6, 100)] {
+        let fist = move |sample: f64| {
+            let turned = if sample <= 100.0 {
+                sample
+            } else {
+                (sample - f64::from(pause)).max(100.0)
+            };
+            turning(scale)(turned)
         };
-        (turn.translation, turn.rotation)
-    });
+        let scenes = [
+            baked_scene(60.0, 240, fist),
+            arm_and_fist_scene(sway(2.0, 0.02), fist),
+        ];
+        for (index, scene) in scenes.iter().enumerate() {
+            let (playback, keyframes) =
+                check_played_against(scene, blended(scene, fit::Blend::Nlerp));
+            assert!(
+                playback.is_nlerp,
+                "scene {index} at {scale}, paused for {pause}"
+            );
+            assert_eq!(keyframes.len(), 240);
+        }
+    }
+}
+
+#[test]
+fn a_joint_that_holds_for_more_steps_than_it_is_fast_for_stays_on_the_normal_path() {
+    // A Fist that turns for `steps` steps, each of which the two paths play
+    // apart, and holds for the rest of the clip. It is a bake from as many
+    // steps of the one as of the other.
+    let fist = |steps: usize| move |sample: f64| turning(1.0)(sample.min(steps as f64));
+    for (steps, is_baked) in [(8, false), (119, false), (120, true)] {
+        let scenes = [
+            baked_scene(60.0, 241, fist(steps)),
+            arm_and_fist_scene(sway(2.0, 0.02), fist(steps)),
+        ];
+        for (index, scene) in scenes.iter().enumerate() {
+            let (playback, keyframes) = check_played(scene);
+            assert_eq!(playback.is_nlerp, is_baked, "scene {index}, {steps} steps");
+            if !is_baked {
+                assert!(
+                    keyframes.len() <= steps + 48,
+                    "{} keyframes",
+                    keyframes.len()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_fast_move_leaves_a_clip_of_many_joints_thinned() {
+    // Fifteen joints. All but the first sway out of step with each other, so
+    // that nearly every frame has a key of one of them. The first holds,
+    // turns fast for 100 frames and holds again, and where it holds it is
+    // keyed where the others are: those steps, which it doesn't move over,
+    // are against a bake.
+    const JOINTS: usize = 15;
+    let mut bones = vec![bone("Root", None, (1..=JOINTS).collect(), None)];
+    bones.push(baked_bone("Joint0", Some(0), 60.0, 240, |sample| {
+        turning(0.6)(sample.clamp(80.0, 180.0))
+    }));
+    for joint in 1..JOINTS {
+        let (period, phase) = (17.0 + 3.7 * joint as f64, 1.3 * joint as f64);
+        let turn = (2.0 + 0.3 * joint as f64).to_radians();
+        let name = format!("Joint{joint}");
+        bones.push(baked_bone(&name, Some(0), 60.0, 240, |sample| {
+            let along = (sample / period + phase).sin();
+            let across = (sample / (period * 0.6) + phase).cos();
+            (
+                [0.01 * along, 0.0, 0.01 * across],
+                math::from_rotation_vector(&[turn * along, 0.4 * turn * across, 0.0]),
+            )
+        }));
+    }
+    let scene = Scene {
+        fps: 60.0,
+        bones,
+        is_looped: None,
+        priority: None,
+        held: Vec::new(),
+    };
     let (playback, keyframes) = check_played(&scene);
     assert!(!playback.is_nlerp);
-    assert_eq!(keyframes.len(), 239);
+    assert!(keyframes.len() >= 228, "{} keyframes", keyframes.len());
+    assert!(playback.keys["Joint0"].len() >= 180);
+    let poses: usize = playback.keys.values().map(Vec::len).sum();
+    assert!(poses <= JOINTS * 240 / 3, "{poses} poses");
 }
 
 /// A KeyframeSequence's key: a sample, a translation, a rotation vector and

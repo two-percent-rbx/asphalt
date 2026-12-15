@@ -22,13 +22,7 @@ use super::{
     Pose,
     math::{self, Mat3, Quat, Vec3},
 };
-use std::{
-    cmp::Ordering,
-    collections::{BTreeMap, BTreeSet},
-    num::NonZero,
-    sync::LazyLock,
-    thread,
-};
+use std::{cmp::Ordering, collections::BTreeMap, num::NonZero, sync::LazyLock, thread};
 
 /// A played pose may be this far from the sample it stands for, in the units
 /// of the bones' translation (studs).
@@ -575,6 +569,17 @@ impl Samples {
     fn between(&self, sample: usize, blend: Blend) -> [Turn; 3] {
         let segment = Segment::new(&self.exact[sample], &self.exact[sample + 1], blend);
         BETWEEN.map(|alpha| segment.at(alpha))
+    }
+
+    /// Whether Roblox's two paths play keys at a sample and at the next
+    /// further apart than the tolerance, somewhere between the two.
+    fn is_blended_apart(&self, sample: usize) -> bool {
+        let nlerped = self.between(sample, Blend::Nlerp);
+        let turned = self.between(sample, Blend::RotationVector);
+        nlerped
+            .iter()
+            .zip(&turned)
+            .any(|(nlerped, turned)| !nlerped.is_near(turned, TOLERANCE))
     }
 
     /// `tolerance` for a pose the normal path plays at `time`, in samples.
@@ -1240,14 +1245,33 @@ fn fit_joint(
     (keys, evidence)
 }
 
-/// Whether a joint stays within float noise of where it starts.
-fn is_still(samples: &Samples) -> bool {
-    (1..samples.exact.len()).all(|last| {
-        !is_moving(samples, 0, last) && {
-            let (from, to) = (&samples.exact[0], &samples.exact[last]);
-            Turn::is_near(from, to, NOISE)
-        }
-    })
+/// Whether a joint's samples, keyed for the normal path, look baked for the
+/// fast path, on a vote of its steps from one sample to the next.
+///
+/// A step is for it where the joint has a key at both samples and the two
+/// paths play those keys apart: a joint keyed by hand seldom has a key a
+/// sample after another, and if the clip is a bake, the normal path plays
+/// that step off it. A step is against it where the joint has no key at one
+/// of the samples, or has both and doesn't move between them: the fast path
+/// needs a key at every sample, and the normal path needed none there. A step
+/// the joint is keyed across and moves over, which the two paths play alike,
+/// is neither.
+///
+/// The joint looks baked when no more steps are against than for: always,
+/// then, when it is keyed at every sample and moves at each.
+fn looks_baked(samples: &Samples, keys: &[Key]) -> bool {
+    let moved_from: Vec<usize> = keys
+        .windows(2)
+        .filter(|pair| pair[1].0 == pair[0].0 + 1)
+        .map(|pair| pair[0].0)
+        .filter(|&first| !samples.exact[first].is_near(&samples.exact[first + 1], NOISE))
+        .collect();
+    let votes_for = moved_from
+        .iter()
+        .filter(|&&first| samples.is_blended_apart(first))
+        .count();
+    let votes_against = samples.exact.len() - 1 - moved_from.len();
+    !moved_from.is_empty() && votes_against <= votes_for
 }
 
 /// The widest even spacing, in samples, at which Linear keys on every joint
@@ -1315,18 +1339,18 @@ fn each_joint<S: Send, T: Send>(
 /// Fits keys to `count` samples of each joint, on whichever of Roblox's two
 /// paths needs fewer poses, the normal path on a tie, as it keeps easings.
 ///
-/// A bake is keyed for the fast path whatever the count: a clip that moves,
-/// whose samples show no keys (`Origin::Curves`), and which the normal path
-/// still keys at every sample once each joint is thinned to the tolerance.
-/// The fast path has a keyframe at every sample too, with every joint keyed
-/// in it, so it needs no keyframe more. The two paths play alike at keys, so
-/// nothing in a bake's samples shows which one played between them. Roblox
-/// plays a sequence keyed at every frame on the fast path, so that is the
-/// likelier, and keyed for it the samples themselves play.
+/// A bake is keyed for the fast path whatever the count. The two paths play
+/// alike at keys, so nothing in a clip's samples shows which one played
+/// between them: a clip whose samples show no keys (`Origin::Curves`) is
+/// taken as a bake when one of its joints looks baked (`looks_baked`), and
+/// keyed for the fast path its samples themselves play.
 ///
-/// A clip with a sample no joint needs a key at stays on the normal path,
-/// however fast a joint turns elsewhere, as does one whose samples show keys:
-/// a sequence that doesn't key every joint in every keyframe plays there.
+/// So a clip keyed by hand keeps its thinned keys and its easings through a
+/// joint's fast move, as long as the joint holds or is thinned for more steps
+/// than the move has, however many joints the clip has. A bake keeps its
+/// frames while its fast joint pauses or slows for no more steps than it has
+/// fast ones. A clip whose samples show keys stays on the normal path: a
+/// sequence that doesn't key every joint in every keyframe plays there.
 pub fn fit(joints: &[Samples], count: usize) -> Fitted {
     // Fitted once to learn what the clip was baked from: keys, if its joints
     // show more samples of keys than of curves. A clip from curves is then
@@ -1385,9 +1409,11 @@ pub fn fit(joints: &[Samples], count: usize) -> Fitted {
         .map(|sample| (sample, Easings::of(Easing::Linear)))
         .collect();
     let normal_poses: usize = normal.iter().map(Vec::len).sum();
-    let keyframes: BTreeSet<usize> = normal.iter().flatten().map(|key| key.0).collect();
-    let is_baked =
-        origin == Origin::Curves && keyframes.len() == count && !joints.iter().all(is_still);
+    let is_baked = origin == Origin::Curves
+        && joints
+            .iter()
+            .zip(&normal)
+            .any(|(samples, keys)| looks_baked(samples, keys));
     if fast.len() * joints.len() < normal_poses || is_baked {
         return Fitted {
             joints: vec![fast; joints.len()],
