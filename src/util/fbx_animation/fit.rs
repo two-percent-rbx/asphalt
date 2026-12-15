@@ -9,7 +9,10 @@
 //!   the second key's quaternion is put on the first's side, each key's axis
 //!   times angle (the angle up to 360 degrees) is lerped, and turned back.
 //! - A sequence that is all Linear, keys every joint in every keyframe or in
-//!   none, and is evenly spaced blends its quaternions by nlerp instead.
+//!   none, and has every gap between keyframes within 5% of the mean gap
+//!   takes a fast path: it blends its quaternions by nlerp instead, and plays
+//!   its keyframes evenly spaced, whatever their times. A gap 6% off the mean
+//!   keeps it off that path.
 
 use super::{
     Pose,
@@ -971,6 +974,21 @@ pub fn fit(joints: &[Samples], count: usize) -> Fitted {
     }
 }
 
+/// A gap between keyframes this far off the mean gap, in percent, keeps a
+/// sequence off Roblox's fast path. One 5% off doesn't. Between the two
+/// nothing is measured, so a sequence there is taken as one that may be on it.
+const UNEVEN_GAP_PERCENT: u64 = 6;
+
+/// Whether Roblox may take keyframes at these samples as evenly spaced.
+fn may_be_evenly_spaced(at: &[usize]) -> bool {
+    let gaps = at.len() as u64 - 1;
+    let length = (at[at.len() - 1] - at[0]) as u64;
+    at.windows(2).all(|pair| {
+        let gap = (pair[1] - pair[0]) as u64;
+        (gap * gaps).abs_diff(length) * 100 < UNEVEN_GAP_PERCENT * length
+    })
+}
+
 /// Picks each key's easing from the ones it can take. A key that can take one
 /// only gets it. One that can take several, such as a still joint's, gets the
 /// style most of the other keys at its sample have, then the easing, else the
@@ -980,10 +998,11 @@ pub fn fit(joints: &[Samples], count: usize) -> Fitted {
 /// a Linear one has direction In.
 ///
 /// `fitted` is the fitted joints, with `samples` theirs in the same order, and
-/// `held` the keys of joints held at rest. When the picks happen to qualify
-/// for Roblox's fast path, and the fitted joints don't play within the
-/// tolerance by nlerp, the last key of the first joint is made Cubic, which
-/// shapes nothing.
+/// `held` the keys of joints held at rest. When the picks may play on
+/// Roblox's fast path, and the fitted joints don't play within the tolerance
+/// there, the last key of the first joint is made Cubic, which shapes nothing
+/// and keeps the sequence off that path. Keys fitted on the normal path play
+/// there only if they are evenly spaced, as the fast path moves the others.
 pub fn pick_easings(
     fitted: &Fitted,
     held: &[Vec<Key>],
@@ -1075,26 +1094,27 @@ pub fn pick_easings(
         })
         .collect();
 
-    let is_like_fast = picked.iter().all(|keys| {
-        *keys.iter().map(|key| key.0).collect::<Vec<_>>()
-            == *picked[0].iter().map(|key| key.0).collect::<Vec<_>>()
-    }) && picked.iter().flatten().all(|key| key.1.is_linear())
-        && picked[0]
-            .windows(2)
-            .all(|pair| pair[1].0 - pair[0].0 == picked[0][1].0 - picked[0][0].0);
-    if is_like_fast {
-        let holds_by_nlerp = samples.iter().all(|samples| {
-            picked[0].windows(2).all(|pair| {
-                let segment = Try {
-                    first: pair[0].0,
-                    last: pair[1].0,
-                    easing: Easing::Linear,
-                    blend: Blend::Nlerp,
-                    tolerance: TOLERANCE,
-                };
-                is_near(samples, &segment)
-            })
-        });
+    let at: Vec<usize> = picked[0].iter().map(|key| key.0).collect();
+    let may_be_fast = picked
+        .iter()
+        .all(|keys| keys.iter().map(|key| key.0).eq(at.iter().copied()))
+        && picked.iter().flatten().all(|key| key.1.is_linear())
+        && may_be_evenly_spaced(&at);
+    if may_be_fast {
+        let is_even = at.windows(2).all(|pair| pair[1] - pair[0] == at[1] - at[0]);
+        let holds_by_nlerp = is_even
+            && samples.iter().all(|samples| {
+                at.windows(2).all(|pair| {
+                    let segment = Try {
+                        first: pair[0],
+                        last: pair[1],
+                        easing: Easing::Linear,
+                        blend: Blend::Nlerp,
+                        tolerance: TOLERANCE,
+                    };
+                    is_near(samples, &segment)
+                })
+            });
         if !holds_by_nlerp {
             picked[0].last_mut().unwrap().1 = Easing::CubicInOut;
         }

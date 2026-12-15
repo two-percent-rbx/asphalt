@@ -237,10 +237,12 @@ fn assert_near(bone: &str, time: f64, played: (&Vec3, &Quat), expected: (&Vec3, 
 
 /// A converted sequence played as Roblox plays one: a joint's keys are the
 /// poses of it with weight, a weight-0 pose is skipped, it holds before its
-/// first key and after its last, and it blends by rotation vector, or by
-/// nlerp in a sequence that keys every joint in every keyframe or in none and
-/// is evenly spaced and all Linear.
+/// first key and after its last, and it blends by rotation vector. A sequence
+/// that keys every joint in every keyframe or in none, is all Linear and has
+/// every gap between keyframes within 5% of the mean gap blends by nlerp
+/// instead, with its keyframes played evenly spaced.
 struct Playback {
+    /// When each keyframe plays.
     times: Vec<f64>,
     keys: BTreeMap<String, Vec<(usize, Vec3, Quat, Easing)>>,
     is_nlerp: bool,
@@ -274,13 +276,21 @@ impl Playback {
             }
         }
 
-        let times: Vec<f64> = keyframes.iter().map(|(time, _)| f64::from(*time)).collect();
-        let gaps: Vec<f64> = times.windows(2).map(|pair| pair[1] - pair[0]).collect();
+        let mut times: Vec<f64> = keyframes.iter().map(|(time, _)| f64::from(*time)).collect();
+        let mean = (times[times.len() - 1] - times[0]) / (times.len() - 1).max(1) as f64;
         let is_nlerp = is_linear
             && keys
                 .values()
                 .all(|keys| keys.is_empty() || keys.len() == times.len())
-            && gaps.iter().all(|gap| (gap - gaps[0]).abs() <= 1e-4);
+            && times
+                .windows(2)
+                .all(|pair| (pair[1] - pair[0] - mean).abs() <= 0.05 * mean + 1e-9);
+        if is_nlerp {
+            let start = times[0];
+            for (index, time) in times.iter_mut().enumerate() {
+                *time = start + index as f64 * mean;
+            }
+        }
 
         (
             Self {
@@ -541,6 +551,40 @@ fn evenly_spaced_keys_that_nlerp_misses_are_kept_off_the_fast_path() {
 }
 
 /// Euler angles in degrees, XYZ, of a rotation: `Rz * Ry * Rx`.
+/// A bone that slides one way, then back, turning round at frame `turn` of
+/// `last`: its samples are a frame less, as frame 0 is the rest.
+fn turning_scene(turn: i64, last: i64) -> Scene {
+    let mut scene = test_scene();
+    let slides = curve(&[(0, 0.0), (1, 0.0), (turn, 3.0), (last, 1.0)]);
+    scene.bones[2].translation.axes[0] = Axis::Curve(slides);
+    scene
+}
+
+#[test]
+fn keys_a_twentieth_off_even_are_kept_off_the_fast_path() {
+    // Samples 0, 21 and 40: gaps 5% off their mean, which Roblox takes as
+    // even, and would play the middle key at sample 20.
+    let (playback, keyframes) = check_played(&turning_scene(22, 41));
+    let easings: Vec<Easing> = playback.keys["Animated"].iter().map(|key| key.3).collect();
+    assert_eq!(keyframes.len(), 3);
+    assert_eq!(
+        easings,
+        [Easing::Linear, Easing::Linear, Easing::CubicInOut]
+    );
+    assert!(!playback.is_nlerp);
+}
+
+#[test]
+fn keys_farther_off_even_are_left_linear() {
+    // Samples 0, 53 and 100: gaps 6% off their mean, which Roblox doesn't
+    // take as even.
+    let (playback, keyframes) = check_played(&turning_scene(54, 101));
+    let easings: Vec<Easing> = playback.keys["Animated"].iter().map(|key| key.3).collect();
+    assert_eq!(keyframes.len(), 3);
+    assert_eq!(easings, [Easing::Linear; 3]);
+    assert!(!playback.is_nlerp);
+}
+
 fn euler_xyz(m: &Mat3) -> Vec3 {
     let y = (-m[2][0]).clamp(-1.0, 1.0).asin();
     let x = m[2][1].atan2(m[2][2]);
