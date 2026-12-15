@@ -135,7 +135,7 @@ fn clip_from_scene(scene: &Scene) -> anyhow::Result<Clip> {
         .collect();
     let samples: Vec<Samples> = fitted_bones
         .iter()
-        .map(|&bone| Samples::new(frames.iter().map(|poses| &poses[bone])))
+        .map(|&bone| Samples::new(frames.iter().map(|poses| poses[bone])))
         .collect();
     let fitted = fit::fit(&samples, count);
 
