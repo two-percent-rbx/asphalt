@@ -758,6 +758,41 @@ fn is_moving(samples: &Samples, first: usize, last: usize) -> bool {
         || math::angle_between(&from.rotation, &to.rotation) > 1000.0 * NOISE.rotation
 }
 
+/// What a clip's samples were baked from, which decides a joint's next key
+/// where no segment from its last plays within float noise.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    /// Not known yet. A joint is taken as baked from keys from where it has
+    /// moved along a segment within float noise, and from curves until then.
+    Unknown,
+    /// A KeyframeSequence's keys: the next sample is the next key, as only
+    /// the segment a joint was baked from stands for it.
+    Keys,
+    /// Anything else, such as curves keyed by hand, which no keys play
+    /// exactly: the next key is the farthest sample a segment reaches within
+    /// the tolerance.
+    Curves,
+}
+
+/// A segment within the tolerance outreaches one within float noise when it
+/// reaches this many times as far, or this many samples where there is none.
+/// Samples baked from keys have a segment within float noise up to each key,
+/// and seldom one within the tolerance that far past it. A slow curve has
+/// short segments within float noise all along it.
+const OUTREACH: usize = 2;
+
+/// What fitting a joint without knowing the clip's origin shows of it, as
+/// the samples its segments span.
+#[derive(Default, Clone, Copy)]
+struct Evidence {
+    /// Along segments within float noise that the joint moves along and none
+    /// within the tolerance outreaches, as keys leave.
+    keys: usize,
+    /// From keys where a segment within the tolerance outreaches, as curves
+    /// leave.
+    curves: usize,
+}
+
 /// A joint's keys on Roblox's normal path. From each key the next is one that
 /// some easing reaches within float noise. Of those, it's the one the segment
 /// after it reaches farthest from, then the one whose two segments play
@@ -769,22 +804,26 @@ fn is_moving(samples: &Samples, first: usize, last: usize) -> bool {
 /// taken stops instead at the first sample where other joints have keys, if
 /// it can, so it keys where the rest do.
 ///
-/// Failing that, a joint baked from keys, which `is_baked` says or which
-/// has moved along a segment within float noise, takes the next sample as
-/// its next key. Any other takes the farthest end within the tolerance, and
-/// failing that, the next sample.
+/// Failing that, the clip's `origin` decides. In a clip from curves, an end
+/// within float noise is also passed over for one within the tolerance that
+/// outreaches it.
+///
+/// Also returns what the joint shows of the clip's origin, when that isn't
+/// known.
 fn fit_joint(
     search: &mut Search,
     shared: &BTreeMap<usize, usize>,
-    is_baked: bool,
-) -> (Vec<Key>, bool) {
+    origin: Origin,
+) -> (Vec<Key>, Evidence) {
     let samples = search.samples;
     let count = samples.exact.len();
     let mut keys = Vec::new();
     let mut first = 0;
-    let mut is_baked = is_baked;
+    let mut is_baked = origin == Origin::Keys;
+    let mut evidence = Evidence::default();
     while first + 1 < count {
-        let exact = search.best_exact(first, shared).map(|end| {
+        let best = search.best_exact(first, shared);
+        let exact = best.map(|end| {
             if is_moving(samples, first, end.0) {
                 return end;
             }
@@ -802,24 +841,41 @@ fn fit_joint(
                 })
                 .unwrap_or(end)
         });
-        if let Some((last, _)) = exact {
-            is_baked |= is_moving(samples, first, last);
-        }
+        let is_exact_moving = exact.is_some_and(|exact| is_moving(samples, first, exact.0));
+        // The end within the tolerance that outreaches the best within float
+        // noise, looked for only where it's used.
+        let outreaching = |search: &mut Search| {
+            let exact_span = best.map_or(1, |best| best.0 - first);
+            search
+                .farthest_approximate(first)
+                .filter(|near| near.0 - first >= OUTREACH * exact_span)
+        };
         let step = (first + 1, Easings::like(Easing::Linear));
-        let next = exact
-            .or_else(|| {
-                if is_baked {
-                    return Some(step);
+        let next = match origin {
+            Origin::Curves => outreaching(search).or(exact).unwrap_or(step),
+            Origin::Unknown | Origin::Keys => {
+                is_baked |= is_exact_moving;
+                match exact {
+                    Some(exact) => exact,
+                    None if is_baked => step,
+                    None => search.farthest_approximate(first).unwrap_or(step),
                 }
-                search.farthest_approximate(first)
-            })
-            .unwrap_or(step);
+            }
+        };
+        if origin == Origin::Unknown && (exact.is_none() || is_exact_moving) {
+            let span = next.0 - first;
+            if outreaching(search).is_some() {
+                evidence.curves += span;
+            } else if exact.is_some() {
+                evidence.keys += span;
+            }
+        }
         keys.push((first, next.1));
         first = next.0;
     }
     // The last key's easing shapes nothing.
     keys.push((count - 1, Easings::ALL));
-    (keys, is_baked)
+    (keys, evidence)
 }
 
 /// Whether a joint stays within float noise of where it starts.
@@ -896,21 +952,32 @@ fn each_joint<S: Send, T: Send>(
 
 /// Fits keys to `count` samples of each joint, on whichever of Roblox's two
 /// paths needs fewer poses, the normal path on a tie, as it keeps easings.
-/// The fast path is also taken when no joint was baked from keys on the
+/// The fast path is also taken when the clip isn't baked from keys on the
 /// normal path and its keys don't play like nlerp between samples: a sequence
 /// baked from the fast path keyed at every frame.
 pub fn fit(joints: &[Samples], count: usize) -> Fitted {
-    // Fitted twice: the second time, each joint prefers the samples where the
-    // first put the keys of other joints that move, and is baked from keys if
-    // any joint was. A joint still until a key that eases slowly out of it
-    // would otherwise take a segment that's only within the tolerance.
+    // Fitted once to learn what the clip was baked from: keys, if its joints
+    // show more samples of keys than of curves. A clip from curves is then
+    // fitted as one.
     let mut searches: Vec<Search> = joints.iter().map(Search::new).collect();
     let alone = BTreeMap::new();
-    let (first_keys, was_baked): (Vec<Vec<Key>>, Vec<bool>) =
-        each_joint(&mut searches, |_, search| fit_joint(search, &alone, false))
+    let fit_alone = |searches: &mut [Search], origin: Origin| -> (Vec<Vec<Key>>, Vec<Evidence>) {
+        each_joint(searches, |_, search| fit_joint(search, &alone, origin))
             .into_iter()
-            .unzip();
-    let is_clip_baked = was_baked.contains(&true);
+            .unzip()
+    };
+    let (unknown_keys, evidence) = fit_alone(&mut searches, Origin::Unknown);
+    let shown = |part: fn(&Evidence) -> usize| evidence.iter().map(part).sum::<usize>();
+    let (origin, first_keys) =
+        if shown(|evidence| evidence.keys) > shown(|evidence| evidence.curves) {
+            (Origin::Keys, unknown_keys)
+        } else {
+            (Origin::Curves, fit_alone(&mut searches, Origin::Curves).0)
+        };
+    // Fitted once more: this time, each joint prefers the samples where the
+    // fit before put the keys of other joints that move. A joint still until
+    // a key that eases slowly out of it would otherwise take a segment that's
+    // only within the tolerance.
     // A key counts where the joint moves into it or out of it.
     let moving_keys = |samples: &Samples, keys: &[Key]| -> Vec<usize> {
         (0..keys.len())
@@ -932,23 +999,20 @@ pub fn fit(joints: &[Samples], count: usize) -> Fitted {
     for &sample in own_keys.iter().flatten() {
         *keyed.entry(sample).or_default() += 1;
     }
-    let (normal, is_baked): (Vec<Vec<Key>>, Vec<bool>) =
-        each_joint(&mut searches, |index, search| {
-            let mut shared = keyed.clone();
-            for sample in &own_keys[index] {
-                *shared.get_mut(sample).unwrap() -= 1;
-            }
-            fit_joint(search, &shared, is_clip_baked)
-        })
-        .into_iter()
-        .unzip();
+    let normal: Vec<Vec<Key>> = each_joint(&mut searches, |index, search| {
+        let mut shared = keyed.clone();
+        for sample in &own_keys[index] {
+            *shared.get_mut(sample).unwrap() -= 1;
+        }
+        fit_joint(search, &shared, origin).0
+    });
 
     let step = fast_path_step(joints, count);
     let fast: Vec<Key> = (0..count)
         .step_by(step)
         .map(|sample| (sample, Easings::of(Easing::Linear)))
         .collect();
-    let is_fast_needed = !is_baked.contains(&true)
+    let is_fast_needed = origin == Origin::Curves
         && !joints.iter().all(is_still)
         && !joints.iter().zip(&normal).all(|(samples, keys)| {
             keys.windows(2).all(|pair| {
@@ -1308,7 +1372,11 @@ mod tests {
     #[test]
     fn a_joint_still_for_longer_than_a_segment_is_keyed_in_between() {
         let samples = joint(3 * MAX_SPAN, |_| ([1.0, 2.0, 3.0], [10.0, 20.0, 30.0]));
-        let (keys, _) = fit_joint(&mut Search::new(&samples), &BTreeMap::new(), false);
+        let (keys, _) = fit_joint(
+            &mut Search::new(&samples),
+            &BTreeMap::new(),
+            Origin::Unknown,
+        );
         let at: Vec<usize> = keys.iter().map(|key| key.0).collect();
         assert_eq!(at.len(), 4, "{at:?}");
         assert!(

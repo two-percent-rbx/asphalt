@@ -725,6 +725,61 @@ fn converting_what_a_conversion_plays_gives_the_same_keys() {
     }
 }
 
+/// Four seconds of a bone swaying once about a tilted axis, `degrees` each
+/// way, and sliding a little: curves keyed by hand, baked at every frame.
+fn swaying_scene(degrees: f64) -> Scene {
+    baked_scene(60.0, 240, |sample| {
+        let sway = (sample as f64 / 240.0 * std::f64::consts::TAU).sin();
+        let turn = degrees.to_radians() * sway;
+        (
+            [0.02 * sway, 0.0, 0.01 * sway],
+            math::from_rotation_vector(&[0.6, 0.64, 0.48].map(|axis| axis * turn)),
+        )
+    })
+}
+
+#[test]
+fn a_slow_sway_keyed_by_hand_is_thinned_to_the_tolerance() {
+    // Near where it turns round and where it passes its rest, a sway plays
+    // within float noise of a short segment, as a clip baked from keys does
+    // of every one.
+    for degrees in [0.5, 2.0] {
+        let (_, keyframes) = check_played(&swaying_scene(degrees));
+        assert!(
+            keyframes.len() <= 60,
+            "{} keyframes for {degrees} degrees",
+            keyframes.len()
+        );
+    }
+}
+
+#[test]
+fn converting_what_a_thinned_sway_plays_gives_the_same_keys() {
+    for degrees in [0.5, 2.0] {
+        let scene = swaying_scene(degrees);
+        let (playback, keyframes) = written(&scene);
+        let rebaked = baked_scene(scene.fps, 240, |sample| {
+            playback
+                .sample("Bone", key_time(sample, scene.fps))
+                .unwrap()
+        });
+        let (again, again_keyframes) = written(&rebaked);
+
+        let times = |keyframes: &[(f32, Vec<DecodedPose>)]| -> Vec<f32> {
+            keyframes.iter().map(|(time, _)| *time).collect()
+        };
+        assert_eq!(times(&keyframes), times(&again_keyframes));
+        let easings = |playback: &Playback| -> Vec<Easing> {
+            playback.keys["Bone"].iter().map(|key| key.3).collect()
+        };
+        let count = keyframes.len();
+        assert_eq!(
+            easings(&playback)[..count - 1],
+            easings(&again)[..count - 1]
+        );
+    }
+}
+
 /// An Arm baked from Linear keys and a Dial that rests, then eases out over
 /// one-frame Linear keys that a Cubic Out from its rest plays within the
 /// tolerance, but not within float noise.
