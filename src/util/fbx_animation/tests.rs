@@ -675,6 +675,30 @@ fn check_played_with(
     (playback, keyframes)
 }
 
+/// How far `playback` turns a bone of `scene` from `expected`, in radians
+/// past what keys at the two frames around are read off: the farthest of
+/// every frame and three times between each two.
+fn farthest_turn(scene: &Scene, playback: &Playback, expected: Motion) -> f64 {
+    let count = Sampler::new(scene).unwrap().count;
+    let mut farthest: f64 = 0.0;
+    for (index, bone) in scene.bones.iter().enumerate() {
+        if !bone.is_animated() {
+            continue;
+        }
+        for quarter in 0..=4 * (count - 1) {
+            let sample = quarter as f64 / 4.0;
+            let (_, played) = playback.sample(&bone.name, sample / scene.fps).unwrap();
+            let read_error = |whole: f64| read_error(&expected(index, whole).1);
+            let share = sample.fract();
+            let read_error =
+                read_error(sample.floor()) * (1.0 - share) + read_error(sample.ceil()) * share;
+            let turn = math::angle_between(&played, &expected(index, sample).1) - read_error;
+            farthest = farthest.max(turn);
+        }
+    }
+    farthest
+}
+
 /// A bone that spins all the way round Y while it rocks about X and Z and
 /// moves, over two seconds, which needs keys at most frames.
 fn spinning_scene() -> Scene {
@@ -1441,7 +1465,8 @@ fn turning(scale: f64) -> impl Fn(f64) -> (Vec3, Quat) {
 fn a_clip_is_keyed_for_the_path_its_file_names() {
     // A Fist that turns fast at every frame beside an Arm that sways. Between
     // two frames the Fist's rotation vectors blend up to 0.09 degrees from
-    // its nlerp, so the two paths play its frames apart.
+    // its nlerp, so the two paths play its frames apart. The Arm's sway is
+    // slow, as curves keyed by hand are.
     let scene = |is_nlerp: Option<bool>| Scene {
         is_nlerp,
         ..arm_and_fist_scene(sway(2.0, 0.02), turning(0.6))
@@ -1457,21 +1482,25 @@ fn a_clip_is_keyed_for_the_path_its_file_names() {
     assert_eq!(keyframes.len(), 240);
     assert_eq!(keys_of(&playback, "Arm").len(), 240);
 
+    // A file that names the normal path was baked from a sequence's keys, so
+    // the Arm keeps the keys it doesn't play within float noise without.
     let normal = scene(Some(false));
     let turned = blended(&normal, fit::Blend::RotationVector);
-    let (playback, keyframes) = check_played_against(&normal, turned);
+    let (playback, keyframes) = check_played_against(&normal, &turned);
     assert!(!playback.is_nlerp);
     assert_eq!(keyframes.len(), 240);
     assert_eq!(keys_of(&playback, "Fist").len(), 240);
-    assert!(keys_of(&playback, "Arm").len() <= 48);
+    assert!(keys_of(&playback, "Arm").len() >= 220);
+    let farthest = farthest_turn(&normal, &playback, &turned);
+    assert!(farthest <= 0.000005, "{farthest} radians");
 
-    // The normal path's poses are the fewer, so it is keyed the same.
+    // With no path named, the normal path's poses are the fewer, and the Arm
+    // is thinned to the tolerance as a curve.
     let (unnamed, unnamed_keyframes) = check_played(&scene(None));
     assert!(!unnamed.is_nlerp);
     assert_eq!(unnamed_keyframes.len(), 240);
-    for name in ["Arm", "Fist"] {
-        assert_eq!(keys_of(&unnamed, name), keys_of(&playback, name), "{name}");
-    }
+    assert_eq!(keys_of(&unnamed, "Fist"), keys_of(&playback, "Fist"));
+    assert!(keys_of(&unnamed, "Arm").len() <= 48);
 }
 
 #[test]
@@ -1554,22 +1583,11 @@ fn keyed_scene(joints: &[KeyedJoint]) -> Scene {
     }
 }
 
-/// How far `playback` turns a joint from what its keys play, in radians past
-/// what keys at the two frames around are read off: the farthest of every
-/// frame of a `keyed_scene` and three times between each two.
-fn farthest_turn(playback: &Playback, joints: &[KeyedJoint]) -> f64 {
-    let turns = joints.iter().flat_map(|&(name, keys)| {
-        (0..=4 * 239).map(move |quarter| {
-            let sample = f64::from(quarter) / 4.0;
-            let (_, played) = playback.sample(name, sample / 60.0).unwrap();
-            let read_error = |whole: f64| read_error(&eased(keys, whole).1);
-            let share = sample.fract();
-            let read_error =
-                read_error(sample.floor()) * (1.0 - share) + read_error(sample.ceil()) * share;
-            math::angle_between(&played, &eased(keys, sample).1) - read_error
-        })
-    });
-    turns.fold(0.0, f64::max)
+/// `farthest_turn` of a `keyed_scene` from what its keys play.
+fn farthest_from_keys(playback: &Playback, joints: &[KeyedJoint]) -> f64 {
+    farthest_turn(&keyed_scene(joints), playback, &|bone, sample| {
+        eased(joints[bone - 1].1, sample)
+    })
 }
 
 /// `check_played` of a `keyed_scene` against what its keys play.
@@ -1707,7 +1725,7 @@ fn a_joint_keyed_at_nearly_every_frame_stays_on_the_normal_path() {
         let (playback, _) = check_keyed(&joints, false);
         assert!(!playback.is_nlerp, "{gaps} gaps");
         assert_eq!(keys_of(&playback, "Fist"), 240 - gaps);
-        let farthest = farthest_turn(&playback, &joints);
+        let farthest = farthest_from_keys(&playback, &joints);
         assert!(farthest <= 0.000005, "{farthest} radians, {gaps} gaps");
     }
     // Beside an Arm keyed by hand, which has a key in each of its gaps.
@@ -1719,7 +1737,7 @@ fn a_joint_keyed_at_nearly_every_frame_stays_on_the_normal_path() {
         assert_eq!(keyframes.len(), 240);
         assert_eq!(keys_of(&playback, "Fist"), 240 - gaps);
         assert_eq!(keys_of(&playback, "Arm"), 5);
-        let farthest = farthest_turn(&playback, &joints);
+        let farthest = farthest_from_keys(&playback, &joints);
         assert!(farthest <= 0.000005, "{farthest} radians, {gaps} gaps");
     }
 }

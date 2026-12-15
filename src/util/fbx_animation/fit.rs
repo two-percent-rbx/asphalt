@@ -1310,7 +1310,9 @@ fn each_joint<S: Send, T: Send>(
 /// The two paths play alike at keys, so nothing in a clip's samples shows
 /// which one played between them. A clip exported from a sequence names the
 /// path that sequence plays on (`named`), and is keyed for it, whatever the
-/// other would take.
+/// other would take. Its samples were baked from that sequence's keys, so on
+/// the normal path it is thinned as a clip from keys, whatever they look
+/// like.
 ///
 /// A clip that names none has no more than its samples, which either path
 /// plays. It is keyed for whichever needs fewer poses, the normal path on a
@@ -1325,7 +1327,12 @@ pub fn fit(joints: &[Samples], count: usize, named: Option<Blend>) -> Fitted {
     if named == Some(Blend::Nlerp) {
         return for_fast_path(fast_path_keys(joints, count));
     }
-    let normal = normal_path_keys(joints);
+    let origin = if is_path_named {
+        Origin::Keys
+    } else {
+        Origin::Unknown
+    };
+    let normal = normal_path_keys(joints, origin);
     if named.is_none() {
         let fast = fast_path_keys(joints, count);
         let normal_poses: usize = normal.iter().map(Vec::len).sum();
@@ -1340,15 +1347,12 @@ pub fn fit(joints: &[Samples], count: usize, named: Option<Blend>) -> Fitted {
     }
 }
 
-/// Each joint's keys for the normal path.
+/// Each joint's keys for the normal path, in a clip baked from `origin`.
 ///
-/// What the clip was baked from, keys or curves, is read from its samples
-/// (`Origin`). That decides how each joint is thinned (`fit_joint`), and
+/// An origin that isn't known, keys or curves, is read from the samples.
+/// Either way it decides only how each joint is thinned (`fit_joint`), and
 /// never the path.
-fn normal_path_keys(joints: &[Samples]) -> Vec<Vec<Key>> {
-    // Fitted once to learn what the clip was baked from: keys, if its joints
-    // show more samples of keys than of curves. A clip from curves is then
-    // fitted as one.
+fn normal_path_keys(joints: &[Samples], origin: Origin) -> Vec<Vec<Key>> {
     let mut searches: Vec<Search> = joints.iter().map(Search::new).collect();
     let alone = BTreeMap::new();
     let fit_alone = |searches: &mut [Search], origin: Origin| -> (Vec<Vec<Key>>, Vec<Evidence>) {
@@ -1356,14 +1360,20 @@ fn normal_path_keys(joints: &[Samples]) -> Vec<Vec<Key>> {
             .into_iter()
             .unzip()
     };
-    let (unknown_keys, evidence) = fit_alone(&mut searches, Origin::Unknown);
-    let shown = |part: fn(&Evidence) -> usize| evidence.iter().map(part).sum::<usize>();
-    let (origin, first_keys) =
+    let (origin, first_keys) = if origin == Origin::Unknown {
+        // Fitted once to learn what the clip was baked from: keys, if its
+        // joints show more samples of keys than of curves. A clip from curves
+        // is then fitted as one.
+        let (unknown_keys, evidence) = fit_alone(&mut searches, Origin::Unknown);
+        let shown = |part: fn(&Evidence) -> usize| evidence.iter().map(part).sum::<usize>();
         if shown(|evidence| evidence.keys) > shown(|evidence| evidence.curves) {
             (Origin::Keys, unknown_keys)
         } else {
             (Origin::Curves, fit_alone(&mut searches, Origin::Curves).0)
-        };
+        }
+    } else {
+        (origin, fit_alone(&mut searches, origin).0)
+    };
     // Fitted once more: this time, each joint prefers the samples where the
     // fit before put the keys of other joints that move. A joint still until
     // a key that eases slowly out of it would otherwise take a segment that's
