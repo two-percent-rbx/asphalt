@@ -1581,6 +1581,41 @@ fn rejects_a_clip_of_too_many_poses() {
     assert!(error.to_string().contains("poses"), "{error}");
 }
 
+/// `settings_fbx`'s nodes with its bone `depth` deep, the last of a chain of
+/// bones.
+fn deep_fbx(depth: usize) -> Vec<Node> {
+    let mut nodes = settings_fbx(None, None);
+    let connection = |child: i64, parent: i64| {
+        let props = vec![string("OO"), Property::I64(child), Property::I64(parent)];
+        node("C", props, Vec::new())
+    };
+    let mut parent = 1;
+    for id in (10..).take(depth - 1) {
+        let name = format!("Above{id}\0\x01Model");
+        nodes[1].children.push(node(
+            "Model",
+            vec![Property::I64(id), string(&name), string("LimbNode")],
+            vec![custom_property(None)],
+        ));
+        nodes[2].children.push(connection(id, parent));
+        parent = id;
+    }
+    nodes[2].children[1] = connection(2, parent);
+    nodes
+}
+
+#[test]
+fn rejects_a_skeleton_too_deep() {
+    let deepest = scene::read(&deep_fbx(scene::MAX_DEPTH)).unwrap();
+    let clip = clip_from_scene(&deepest).unwrap();
+    assert!(write_keyframe_sequence(&clip, "deep").is_ok());
+
+    for depth in [scene::MAX_DEPTH + 1, 20_000] {
+        let error = scene::read(&deep_fbx(depth)).err().unwrap();
+        assert!(error.to_string().contains("256 bones deep"), "{error}");
+    }
+}
+
 /// `settings_fbx`'s nodes at a custom frame rate.
 fn custom_rate_fbx(fps: f64) -> Vec<Node> {
     let mut nodes = settings_fbx(None, None);

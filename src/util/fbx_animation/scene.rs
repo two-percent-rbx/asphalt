@@ -13,6 +13,9 @@ pub const TICKS_PER_SECOND: f64 = 46_186_158_000.0;
 /// The highest frame rate read. A clip's keys at a thousandth of a second
 /// land on its frames.
 const MAX_FPS: f64 = 1000.0;
+/// The deepest a bone is read, a root being 1 deep. A keyframe's poses nest
+/// as the bones do, and are built and written by going down them.
+pub const MAX_DEPTH: usize = 256;
 
 pub struct Scene {
     pub fps: f64,
@@ -476,10 +479,16 @@ pub fn read(nodes: &[Node]) -> anyhow::Result<Scene> {
     };
 
     let mut bones: Vec<Bone> = Vec::new();
-    let mut to_visit: Vec<(i64, Option<usize>)> =
-        roots.iter().rev().map(|&id| (id, None)).collect();
-    while let Some((id, parent)) = to_visit.pop() {
+    let mut to_visit: Vec<(i64, Option<usize>, usize)> =
+        roots.iter().rev().map(|&id| (id, None, 1)).collect();
+    while let Some((id, parent, depth)) = to_visit.pop() {
         let model = &models[&id];
+        if depth > MAX_DEPTH {
+            bail!(
+                "FBX's skeleton is more than {MAX_DEPTH} bones deep at {}",
+                model.name
+            );
+        }
         let index = bones.len();
         if let Some(parent) = parent {
             bones[parent].children.push(index);
@@ -514,7 +523,12 @@ pub fn read(nodes: &[Node]) -> anyhow::Result<Scene> {
         });
 
         if let Some(children) = bone_children.get(&Some(id)) {
-            to_visit.extend(children.iter().rev().map(|&child| (child, Some(index))));
+            to_visit.extend(
+                children
+                    .iter()
+                    .rev()
+                    .map(|&child| (child, Some(index), depth + 1)),
+            );
         }
     }
 
