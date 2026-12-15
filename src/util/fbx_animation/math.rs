@@ -99,7 +99,7 @@ fn normalize(q: &Quat) -> Quat {
     q.map(|x| x / len)
 }
 
-fn dot(a: &Quat, b: &Quat) -> f64 {
+pub fn dot(a: &Quat, b: &Quat) -> f64 {
     (0..4).map(|i| a[i] * b[i]).sum()
 }
 
@@ -136,9 +136,14 @@ pub fn nlerp(a: &Quat, b: &Quat, alpha: f64) -> Quat {
     normalize(&[0, 1, 2, 3].map(|i| a[i] + (b[i] - a[i]) * alpha))
 }
 
-/// The angle in radians of the turn from one rotation to the other.
+/// The angle in radians of the turn from one rotation to the other, NaN when
+/// either holds one: `min` would drop it and measure no turn at all.
 pub fn angle_between(a: &Quat, b: &Quat) -> f64 {
-    2.0 * dot(a, b).abs().min(1.0).acos()
+    let cosine = dot(a, b).abs();
+    if cosine >= 1.0 {
+        return 0.0;
+    }
+    2.0 * cosine.acos()
 }
 
 #[cfg(test)]
@@ -168,6 +173,15 @@ mod tests {
         let a = quat_from_mat(&axis_rotation(1, 0.0));
         let b = quat_from_mat(&axis_rotation(1, 90.0));
         assert!((angle_between(&a, &b) - std::f64::consts::FRAC_PI_2).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_nan_rotation_is_near_nothing() {
+        let turn = quat_from_mat(&axis_rotation(1, 90.0));
+        let nan = [f64::NAN; 4];
+        assert!(angle_between(&turn, &nan).is_nan());
+        assert!(angle_between(&nan, &turn).is_nan());
+        assert_eq!(angle_between(&turn, &turn.map(|x| x * (1.0 + 1e-9))), 0.0);
     }
 
     #[test]

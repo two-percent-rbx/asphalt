@@ -981,6 +981,56 @@ fn an_axis_without_a_curve_holds_its_curve_nodes_value() {
     assert_eq!(translation, [0.0, 2.5, 0.0]);
 }
 
+/// A `P` node of a `Properties70`.
+fn p(name: &str, ty: &str, values: Vec<Property>) -> Node {
+    let mut props = vec![string(name), string(ty), string(""), string("A")];
+    props.extend(values);
+    node("P", props, Vec::new())
+}
+
+#[test]
+fn rejects_values_that_are_not_finite() {
+    let curve_values = |nodes: &mut Vec<Node>, values: Property| {
+        nodes[1].children[3].children[1].props = vec![values];
+    };
+    for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut nodes = settings_fbx(None, None);
+        curve_values(&mut nodes, Property::F32Array(vec![0.0, value]));
+        let error = scene::read(&nodes).err().unwrap();
+        assert!(format!("{error:?}").contains("not finite"), "{error:?}");
+    }
+
+    // A float64 past float32's range.
+    let mut nodes = settings_fbx(None, None);
+    curve_values(&mut nodes, Property::F64Array(vec![0.0, 1e300]));
+    assert!(scene::read(&nodes).is_err());
+    let mut nodes = settings_fbx(None, None);
+    curve_values(&mut nodes, Property::F64Array(vec![0.0, 1.0]));
+    assert!(scene::read(&nodes).is_ok());
+
+    // A bone's static value, and what a curve node's axis without a curve holds.
+    for value in [f64::NAN, f64::INFINITY] {
+        let vector = || vec![Property::F64(0.0), Property::F64(value), Property::F64(0.0)];
+        let mut nodes = settings_fbx(None, None);
+        nodes[1].children[1].children = vec![node(
+            "Properties70",
+            Vec::new(),
+            vec![p("Lcl Rotation", "Lcl Rotation", vector())],
+        )];
+        let error = scene::read(&nodes).err().unwrap();
+        assert!(format!("{error:?}").contains("not finite"), "{error:?}");
+
+        let mut nodes = settings_fbx(None, None);
+        nodes[1].children[2].children.push(node(
+            "Properties70",
+            Vec::new(),
+            vec![p("d|Y", "Number", vec![Property::F64(value)])],
+        ));
+        let error = scene::read(&nodes).err().unwrap();
+        assert!(format!("{error:?}").contains("not finite"), "{error:?}");
+    }
+}
+
 #[test]
 fn rejects_an_hour_long_clip() {
     let mut scene = test_scene();

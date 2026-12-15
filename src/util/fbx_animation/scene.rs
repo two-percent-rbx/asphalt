@@ -128,6 +128,9 @@ impl Model<'_> {
                 .and_then(Property::as_f64)
                 .with_context(|| format!("{}'s {name} is not a vector", self.name))?;
         }
+        if !out.iter().all(|value| value.is_finite()) {
+            bail!("{}'s {name} is not finite", self.name);
+        }
         Ok(out)
     }
 
@@ -216,6 +219,10 @@ fn read_curve(node: &Node) -> anyhow::Result<Curve> {
     }
     if times.windows(2).any(|pair| pair[0] >= pair[1]) {
         bail!("An FBX AnimationCurve's keys are out of order");
+    }
+    // A float64 value past float32's range is infinite by now.
+    if !values.iter().all(|value| value.is_finite()) {
+        bail!("An FBX AnimationCurve has a value that is not finite");
     }
 
     let flags = match node.child("KeyAttrFlags").and_then(|n| n.props.first()) {
@@ -356,6 +363,9 @@ pub fn read(nodes: &[Node]) -> anyhow::Result<Scene> {
                 let props = properties70(node);
                 let defaults = [b"d|X", b"d|Y", b"d|Z"]
                     .map(|name| props.get(name.as_slice())?.first()?.as_f64());
+                if !defaults.iter().flatten().all(|value| value.is_finite()) {
+                    bail!("An FBX AnimationCurveNode has a value that is not finite");
+                }
                 curve_nodes.insert(object_id(node)?, defaults);
             }
             "AnimationCurve" => {
