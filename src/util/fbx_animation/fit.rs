@@ -86,7 +86,8 @@ const NOISE: Tolerance = Tolerance {
     is_read_allowed: false,
 };
 
-/// A key read this near its rotation, in radians, is written as it is.
+/// A matrix that Roblox reads this near its rotation, in radians, is written
+/// as it is: its diagonal isn't stepped, and it isn't put on the grid.
 const FINE_READ: f64 = NOISE.rotation / 10.0;
 
 /// Every way to step the three entries of a matrix's diagonal by up to two
@@ -264,12 +265,13 @@ fn on_grid(rotation: &Mat3, axis: &Vec3) -> Vec<Mat3> {
 /// across the diagonal that shrink with the angle's sine, and differently
 /// for another rotation float noise away: a key would be read somewhere else
 /// each time it was written again, and a hold's two keys apart. A rotation
-/// past a quarter turn that isn't read within float noise is written as the
+/// past a quarter turn that isn't read within `FINE_READ` is written as the
 /// nearest of the ones Roblox reads the same when written again: a few on a
-/// grid (`on_grid`), and the half turn about its axis. One that is read
-/// within float noise keeps its stepped diagonal. Now and then, what Roblox
-/// reads of such a key isn't read within float noise in its turn, and it
-/// goes on the grid the next time it's written.
+/// grid (`on_grid`), and the half turn about its axis. One that is read that
+/// finely keeps its stepped diagonal. What Roblox reads of either is read
+/// within float noise of it when it's written again, but for one key kept
+/// off the grid in five million rotations measured, which moved 0.0004
+/// degrees, once.
 ///
 /// A sequence for the fast path (`Blend::Nlerp`) keeps the entries off the
 /// diagonal as they are. That path reads the matrix's quaternion, which
@@ -278,7 +280,7 @@ fn on_grid(rotation: &Mat3, axis: &Vec3) -> Vec<Mat3> {
 pub fn written(rotation: &Mat3, blend: Blend) -> Mat3 {
     let (error, stepped) = with_diagonal_stepped(rotation);
     let is_past_a_quarter_turn = rotation[0][0] + rotation[1][1] + rotation[2][2] < 1.0;
-    if blend == Blend::Nlerp || error <= NOISE.rotation || !is_past_a_quarter_turn {
+    if blend == Blend::Nlerp || error <= FINE_READ || !is_past_a_quarter_turn {
         return stepped;
     }
     let exact = math::quat_from_mat(rotation);
@@ -1870,19 +1872,16 @@ mod tests {
     fn a_key_roblox_read_is_read_the_same_when_written_again() {
         // Where the angle is read coarsely, and at half a turn, where the
         // axis is read from the diagonal. Then up to half a turn, where the
-        // axis is read coarsely and the key is read within float noise. A
-        // key in a few thousand there moves further, once, as far as the
-        // grid's axes are apart: its first write was read within float
-        // noise, and what was read of it isn't in turn, so it goes on the
-        // grid.
-        let near = NOISE.rotation + SLACK.rotation;
+        // axis is read coarsely too: a key there is read within half of
+        // float noise of what was read of it before, on the grid or off it.
+        let near = NOISE.rotation / 2.0;
         let bands = [
-            (0.01, 0.2, 0.000001, 0.000001),
-            (0.2, 5.0, 0.000001, 0.000001),
-            (180.0, 180.0, 0.000001, 0.000001),
-            (170.0, 179.5, near, 0.00005),
-            (179.5, 179.99, near, 0.00005),
-            (179.99, 180.0, near, 0.00005),
+            (0.01, 0.2, 0.000001),
+            (0.2, 5.0, 0.000001),
+            (180.0, 180.0, 0.000001),
+            (170.0, 179.5, near),
+            (179.5, 179.99, near),
+            (179.99, 180.0, near),
         ];
         let apart = |one: &Vec3, other: &Vec3| {
             math::angle_between(
@@ -1892,24 +1891,21 @@ mod tests {
         };
         let read_again =
             |read: &Vec3| math::axis_angle(&written(&matrix(read), Blend::RotationVector));
-        for (low, high, near, farthest) in bands {
-            let mut strays = 0;
+        for (low, high, near) in bands {
             for rotation in turns(low, high) {
                 let read = math::axis_angle(&written(&rotation, Blend::RotationVector));
                 let again = read_again(&read);
                 let moved = apart(&read, &again);
                 assert!(
-                    moved <= farthest,
+                    moved <= near,
                     "{read:?} is read as {again:?}, {moved} radians off"
                 );
-                strays += usize::from(moved > near);
                 let settled = apart(&again, &read_again(&again));
                 assert!(
                     settled <= near,
                     "{again:?} is read {settled} radians off the third time"
                 );
             }
-            assert!(strays <= 3, "{strays} keys from {low} to {high} degrees");
         }
     }
 
