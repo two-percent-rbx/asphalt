@@ -291,6 +291,13 @@ impl Samples {
         }
     }
 
+    /// Whether every pose can be written: one too far for a float32 can't.
+    pub fn is_finite(&self) -> bool {
+        self.played
+            .iter()
+            .all(|turn| turn.translation.iter().all(|value| value.is_finite()))
+    }
+
     /// The exact pose a quarter, half and three quarters of the way from a
     /// sample to the next by nlerp, as the fast path plays two keys a sample
     /// apart, and within float noise of the normal path.

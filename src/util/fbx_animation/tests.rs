@@ -483,15 +483,16 @@ fn baked(last: i64, value: impl Fn(f64) -> f64) -> Curve {
 /// Writes and reads back the scene's clip, and checks that every frame plays
 /// within the tolerance. Returns the playback and keyframes.
 fn check_played(scene: &Scene) -> (Playback, Vec<(f32, Vec<DecodedPose>)>) {
-    let frames = sample(scene).unwrap();
+    let sampler = Sampler::new(scene).unwrap();
     let (playback, keyframes) = written(scene);
 
-    for (index, poses) in frames.iter().enumerate() {
+    for index in 0..sampler.count {
         let time = key_time(index, scene.fps);
-        for (bone, pose) in scene.bones.iter().zip(poses) {
+        for (bone_index, bone) in scene.bones.iter().enumerate() {
             if !bone.is_animated() {
                 continue;
             }
+            let pose = sampler.pose(bone_index, index);
             let (translation, rotation) = playback.sample(&bone.name, time).unwrap();
             let expected = (pose.translation, math::quat_from_mat(&pose.rotation));
             assert_near(
@@ -1038,6 +1039,21 @@ fn rejects_an_hour_long_clip() {
     scene.bones[2].translation.axes[0] = Axis::Curve(hours);
     let error = clip_from_scene(&scene).err().unwrap();
     assert!(error.to_string().contains("3600 seconds"), "{error}");
+}
+
+#[test]
+fn rejects_a_clip_of_too_many_poses() {
+    let mut scene = test_scene();
+    scene.fps = 1000.0;
+    let long = curve_at(scene.fps, &[(0, 0.0), (MAX_POSES as i64 / 2 + 1, 1.0)]);
+    scene.bones[2].translation.axes[0] = Axis::Curve(long);
+    assert!(clip_from_scene(&scene).is_ok_and(|clip| clip.times.len() < 1000));
+
+    let also_long = curve_at(scene.fps, &[(0, 0.0), (MAX_POSES as i64 / 2 + 1, 1.0)]);
+    scene.bones[3].translation.axes[0] = Axis::Curve(also_long);
+    let error = clip_from_scene(&scene).err().unwrap();
+    assert!(error.to_string().contains("2 bones"), "{error}");
+    assert!(error.to_string().contains("poses"), "{error}");
 }
 
 /// `settings_fbx`'s nodes at a custom frame rate.

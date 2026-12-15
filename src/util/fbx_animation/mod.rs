@@ -46,6 +46,11 @@ use std::collections::{BTreeMap, BTreeSet};
 /// The longest clip converted, an hour.
 const MAX_SECONDS: f64 = 3600.0;
 
+/// The most poses a clip is fitted to: its frames times its bones that are
+/// animated or held. A pose takes about 200 bytes to fit and, if it's keyed,
+/// about 1.5 KB to write, so a clip takes 2 GB at most.
+const MAX_POSES: usize = 1_250_000;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Priority {
     Idle,
@@ -106,9 +111,9 @@ struct Clip {
     roots: Vec<usize>,
     /// The keyframes' times in seconds.
     times: Vec<f64>,
-    /// Each keyframe's poses of the bones keyed in it, and each one's easing. A
+    /// Each bone's keys in order: the keyframe, the pose and its easing. A
     /// bone in `roblox_held` is the identity in every keyframe.
-    keys: Vec<Vec<Option<(Pose, Easing)>>>,
+    keys: Vec<Vec<(usize, Pose, Easing)>>,
 }
 
 /// Converts the FBX in `data` into a `.rbxm` holding one KeyframeSequence
@@ -124,8 +129,8 @@ fn read_clip(data: &[u8]) -> anyhow::Result<Clip> {
 }
 
 fn clip_from_scene(scene: &Scene) -> anyhow::Result<Clip> {
-    let frames = sample(scene)?;
-    let count = frames.len();
+    let sampler = Sampler::new(scene)?;
+    let count = sampler.count;
     let bone_count = scene.bones.len();
 
     // A held bone's curves are ignored: they're float noise under a moving
@@ -133,10 +138,26 @@ fn clip_from_scene(scene: &Scene) -> anyhow::Result<Clip> {
     let fitted_bones: Vec<usize> = (0..bone_count)
         .filter(|bone| scene.bones[*bone].is_animated() && !scene.held.contains(bone))
         .collect();
+    let poses = count.saturating_mul(fitted_bones.len() + scene.held.len());
+    if poses > MAX_POSES {
+        bail!(
+            "FBX's animation is {count} frames of {} bones, {poses} poses, and at most {MAX_POSES} \
+             are converted; shorten it or lower its frame rate",
+            fitted_bones.len() + scene.held.len()
+        );
+    }
     let samples: Vec<Samples> = fitted_bones
         .iter()
-        .map(|&bone| Samples::new(frames.iter().map(|poses| poses[bone])))
+        .map(|&bone| Samples::new((0..count).map(|sample| sampler.pose(bone, sample))))
         .collect();
+    for (&bone, samples) in fitted_bones.iter().zip(&samples) {
+        if !samples.is_finite() {
+            bail!(
+                "FBX moves {} farther than a float32 holds",
+                scene.bones[bone].name
+            );
+        }
+    }
     let fitted = fit::fit(&samples, count);
 
     // A held bone is keyed in every keyframe.
@@ -161,20 +182,23 @@ fn clip_from_scene(scene: &Scene) -> anyhow::Result<Clip> {
         .enumerate()
         .map(|(index, &sample)| (sample, index))
         .collect();
-    let mut keys = vec![vec![None; bone_count]; keyframe_samples.len()];
+    let mut keys = vec![Vec::new(); bone_count];
     let rest = Pose {
         translation: [0.0; 3],
         rotation: math::IDENTITY,
     };
     for (&bone, bone_keys) in fitted_bones.iter().chain(&scene.held).zip(&easings) {
-        for &(sample, easing) in bone_keys {
-            let pose = if scene.held.contains(&bone) {
-                rest
-            } else {
-                frames[sample][bone]
-            };
-            keys[index_of[&sample]][bone] = Some((pose, easing));
-        }
+        keys[bone] = bone_keys
+            .iter()
+            .map(|&(sample, easing)| {
+                let pose = if scene.held.contains(&bone) {
+                    rest
+                } else {
+                    sampler.pose(bone, sample)
+                };
+                (index_of[&sample], pose, easing)
+            })
+            .collect();
     }
 
     Ok(Clip {
@@ -215,61 +239,69 @@ fn key_time(index: usize, fps: f64) -> f64 {
     index as f64 / fps
 }
 
-/// Every bone's pose at every frame from frame 1, frame 0 being the rest.
-fn sample(scene: &Scene) -> anyhow::Result<Vec<Vec<Pose>>> {
-    let curves = || {
-        scene
-            .bones
-            .iter()
-            .flat_map(|bone| bone.translation.curves().chain(bone.rotation.curves()))
-    };
+/// A scene's bones posed against their rests at the clip's samples: its
+/// frames from frame 1, frame 0 being the rest.
+struct Sampler<'a> {
+    scene: &'a Scene,
+    /// Each bone's rest translation, and its rest rotation inverted.
+    rests: Vec<(Vec3, Mat3)>,
+    /// How many samples the clip has, up to its last key.
+    count: usize,
+}
 
-    let end = curves()
-        .map(|curve| *curve.times.last().unwrap())
-        .max()
-        .context("FBX has a skeleton but no animation")?;
-    let last_frame = (end as f64 * scene.fps / TICKS_PER_SECOND).round();
-    if last_frame < 1.0 {
-        bail!("FBX has no keys after frame 0, which holds the rest");
-    }
-    if last_frame > MAX_SECONDS * scene.fps {
-        bail!("FBX's animation runs past {MAX_SECONDS} seconds");
-    }
+impl<'a> Sampler<'a> {
+    fn new(scene: &'a Scene) -> anyhow::Result<Self> {
+        let curves = || {
+            scene
+                .bones
+                .iter()
+                .flat_map(|bone| bone.translation.curves().chain(bone.rotation.curves()))
+        };
 
-    if curves().any(|curve| curve.interpolations.contains(&Interpolation::Cubic)) {
-        warn!("FBX has cubic keys, which are read as linear; bake the animation to keep its shape");
-    }
+        let end = curves()
+            .map(|curve| *curve.times.last().unwrap())
+            .max()
+            .context("FBX has a skeleton but no animation")?;
+        let last_frame = (end as f64 * scene.fps / TICKS_PER_SECOND).round();
+        if last_frame < 1.0 {
+            bail!("FBX has no keys after frame 0, which holds the rest");
+        }
+        if last_frame > MAX_SECONDS * scene.fps {
+            bail!("FBX's animation runs past {MAX_SECONDS} seconds");
+        }
 
-    let rests: Vec<(Vec3, Mat3)> = scene
-        .bones
-        .iter()
-        .map(|bone| {
-            let rotation = local_matrix(bone, &bone.rotation.value);
-            (bone.translation.value, math::transpose(&rotation))
+        if curves().any(|curve| curve.interpolations.contains(&Interpolation::Cubic)) {
+            warn!(
+                "FBX has cubic keys, which are read as linear; bake the animation to keep its shape"
+            );
+        }
+
+        Ok(Self {
+            scene,
+            rests: scene
+                .bones
+                .iter()
+                .map(|bone| {
+                    let rotation = local_matrix(bone, &bone.rotation.value);
+                    (bone.translation.value, math::transpose(&rotation))
+                })
+                .collect(),
+            count: last_frame as usize,
         })
-        .collect();
+    }
 
-    let poses_at = |tick: f64| -> Vec<Pose> {
-        scene
-            .bones
-            .iter()
-            .zip(&rests)
-            .map(|(bone, (rest_translation, rest_inverse))| {
-                let translation = bone.translation.sample(tick);
-                let rotation = local_matrix(bone, &bone.rotation.sample(tick));
-                Pose {
-                    translation: math::mul_vec(
-                        rest_inverse,
-                        &math::sub(&translation, rest_translation),
-                    ),
-                    rotation: math::mul(rest_inverse, &rotation),
-                }
-            })
-            .collect()
-    };
-    Ok((1..=last_frame as usize)
-        .map(|frame| poses_at(frame_tick(frame, scene.fps) as f64))
-        .collect())
+    /// A bone's pose at a sample.
+    fn pose(&self, bone: usize, sample: usize) -> Pose {
+        let tick = frame_tick(sample + 1, self.scene.fps) as f64;
+        let (rest_translation, rest_inverse) = &self.rests[bone];
+        let bone = &self.scene.bones[bone];
+        let translation = bone.translation.sample(tick);
+        let rotation = local_matrix(bone, &bone.rotation.sample(tick));
+        Pose {
+            translation: math::mul_vec(rest_inverse, &math::sub(&translation, rest_translation)),
+            rotation: math::mul(rest_inverse, &rotation),
+        }
+    }
 }
 
 fn cframe(pose: &Pose) -> CFrame {
@@ -296,8 +328,13 @@ fn pose_builder(clip: &Clip, keyframe: usize, bone: usize) -> Option<InstanceBui
         .iter()
         .filter_map(|&child| pose_builder(clip, keyframe, child))
         .collect();
-    let (cframe, weight, easing) = match &clip.keys[keyframe][bone] {
-        Some((pose, easing)) => (cframe(pose), 1.0f32, *easing),
+    let keys = &clip.keys[bone];
+    let key = keys
+        .binary_search_by_key(&keyframe, |key| key.0)
+        .ok()
+        .map(|index| &keys[index]);
+    let (cframe, weight, easing) = match key {
+        Some((_, pose, easing)) => (cframe(pose), 1.0f32, *easing),
         // A pose that only carries the ones below it is skipped by its
         // weight of 0.
         None if !children.is_empty() => (CFrame::identity(), 0.0, Easing::Linear),
