@@ -1721,6 +1721,41 @@ fn a_bone_whose_curves_are_only_float_noise_is_not_keyed() {
     }
 }
 
+/// Arm turns, and Fist is `radians` and `studs` off its rest at every frame.
+fn off_rest_scene(radians: f64, studs: f64) -> Scene {
+    let level = |value: f64| Axis::Curve(curve(&[(0, 0.0), (1, value as f32), (6, value as f32)]));
+    let mut arm = bone("Arm", None, vec![1], None);
+    arm.rotation.axes[0] = Axis::Curve(curve(&[(0, 0.0), (1, 0.0), (6, 30.0)]));
+    let mut fist = bone("Fist", Some(0), Vec::new(), None);
+    fist.translation.axes[1] = level(studs);
+    fist.rotation.axes[2] = level(radians.to_degrees());
+    Scene {
+        fps: 60.0,
+        bones: vec![arm, fist],
+        is_looped: None,
+        priority: None,
+        held: Vec::new(),
+    }
+}
+
+/// The level is 0.000005 radians and 0.000002 studs: Fist is 0.9 and 1.1 of
+/// it off its rest.
+#[test]
+fn a_joint_is_keyed_from_just_past_the_at_rest_level() {
+    let is_keyed = |radians: f64, studs: f64| {
+        let (playback, _) = written(&off_rest_scene(radians, studs));
+        playback
+            .keys
+            .get("Fist")
+            .is_some_and(|keys| !keys.is_empty())
+    };
+    assert!(!is_keyed(0.0000045, 0.0));
+    assert!(is_keyed(0.0000055, 0.0));
+    assert!(!is_keyed(0.0, 0.0000018));
+    assert!(is_keyed(0.0, 0.0000022));
+    assert!(!is_keyed(0.0000045, 0.0000018));
+}
+
 #[test]
 fn rejects_a_clip_that_leaves_every_bone_at_its_rest() {
     let mut scene = noise_scene();

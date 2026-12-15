@@ -90,6 +90,11 @@ const NOISE: Tolerance = Tolerance {
 /// as it is: its diagonal isn't stepped, and it isn't put on the grid.
 const FINE_READ: f64 = NOISE.rotation / 10.0;
 
+/// A joint within this of its rest at every sample, 0.000005 radians and
+/// 0.000002 studs, is at rest: its curves are the float noise a bake gives a
+/// bone under one that moves, and it is keyed only where the file holds it.
+const AT_REST: Tolerance = NOISE;
+
 /// Every way to step the three entries of a matrix's diagonal by up to two
 /// float32 values each, the fewest steps first.
 static NUDGES: LazyLock<Vec<[i8; 3]>> = LazyLock::new(|| {
@@ -546,13 +551,13 @@ impl Samples {
         }
     }
 
-    /// Whether the joint is at its rest at every sample, within float noise.
+    /// Whether the joint is at its rest at every sample, within `AT_REST`.
     pub fn is_at_rest(&self) -> bool {
         const REST: Turn = Turn {
             translation: [0.0; 3],
             rotation: math::NO_TURN,
         };
-        self.exact.iter().all(|turn| turn.is_near(&REST, NOISE))
+        self.exact.iter().all(|turn| turn.is_near(&REST, AT_REST))
     }
 
     /// Whether every pose can be written: one too far for a float32 can't.

@@ -13,9 +13,9 @@
 //! key on, `Time` the nearest float32 to its time from frame 1. A bone is
 //! posed only in its own keyframes. A bone with no animation curves isn't
 //! animated, and neither is one whose curves leave it at its rest at every
-//! frame, within float noise: a bake gives such curves to a bone under one
-//! that moves. Where an animated bone below a bone needs it in the chain, the
-//! bone is an identity pose of weight 0, which Roblox skips, so that a
+//! frame, within `AT_REST` in `fit`: a bake gives such curves to a bone under
+//! one that moves. Where an animated bone below a bone needs it in the chain,
+//! the bone is an identity pose of weight 0, which Roblox skips, so that a
 //! lower-priority animation shows through.
 //!
 //! The clip's settings are read from custom properties on a root bone or the
