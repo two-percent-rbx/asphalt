@@ -1075,6 +1075,23 @@ fn is_moving(samples: &Samples, first: usize, last: usize) -> bool {
         || math::angle_between(&from.rotation, &to.rotation) > 1000.0 * NOISE.rotation
 }
 
+/// A segment within float noise bends at a sample it plays this share of
+/// float noise off, or more.
+const BEND_SHARE: f64 = 0.5;
+
+/// Whether the segment from a key at `first` to `end` bends at `middle`: a
+/// key there that the joint plays nearly the same without.
+fn is_bent_at(samples: &Samples, first: usize, end: Key, middle: usize) -> bool {
+    let (last, easings) = end;
+    let alpha = (middle - first) as f64 / (last - first) as f64;
+    let played = samples
+        .segment(first, last, Blend::RotationVector)
+        .at(preferred(easings).ease(alpha));
+    !played
+        .distance(&samples.exact[middle])
+        .is_within(NOISE, BEND_SHARE)
+}
+
 /// What a clip's samples were baked from, which decides a joint's next key
 /// where no segment from its last plays within float noise.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1118,11 +1135,17 @@ struct Evidence {
 /// past it within float noise, and the segment after doesn't; a joint that
 /// hardly moves fits past its key too, but less near. Of ends alike in
 /// reach, the one where `shared` has the most other joints keyed is taken
-/// first. A joint that is still up to the end taken, within float noise,
-/// stops instead at the first sample where other joints have keys, if it
-/// can, so it keys where the rest do. One that moves at all keeps its end:
-/// a clip thinned to keys that only play near it has each joint's keys at
-/// its own samples, and what they play is fitted to the same keys.
+/// first.
+///
+/// A joint that hardly moves up to the end taken stops instead at the first
+/// sample where other joints have keys, if it can, when it's still up to the
+/// end, within float noise, or the segment to the end bends there
+/// (`is_bent_at`). So it keys where the rest do, and a key it plays nearly
+/// the same without, which one bake's float noise shows and the next one's
+/// hides, comes back from both. Where the segment passes straight through,
+/// the joint keeps its end: a clip thinned to keys that only play near it
+/// has each joint's keys at its own samples, and what they play is fitted to
+/// the same keys.
 ///
 /// Failing that, the clip's `origin` decides. In a clip from curves, an end
 /// within float noise is also passed over for one within the tolerance that
@@ -1144,13 +1167,16 @@ fn fit_joint(
     while first + 1 < count {
         let best = search.best_exact(first, shared);
         let exact = best.map(|end| {
-            if !samples.exact[first].is_near(&samples.exact[end.0], NOISE) {
+            if is_moving(samples, first, end.0) {
                 return end;
             }
+            let is_still = samples.exact[first].is_near(&samples.exact[end.0], NOISE);
             let still_until = samples.still_until(first, NOISE);
             shared
                 .range(first + 1..end.0)
-                .filter(|(_, count)| **count > 0)
+                .filter(|&(&last, &count)| {
+                    count > 0 && (is_still || is_bent_at(samples, first, end, last))
+                })
                 .find_map(|(&last, _)| {
                     let easings = if last == first + 1 {
                         Easings::like(Easing::Linear)
@@ -1998,7 +2024,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_still_joint_stops_where_other_joints_have_keys() {
+    fn a_joint_stops_where_other_joints_have_keys_only_if_still_or_bent_there() {
         let shared: BTreeMap<usize, usize> = [(7, 1), (13, 2)].into_iter().collect();
         let still = joint(20, |_| ([1.0, 2.0, 3.0], [10.0, 20.0, 30.0]));
         // A twentieth of a degree over the clip, straight: 170 times float
@@ -2006,6 +2032,20 @@ mod tests {
         let turning = joint(20, |sample| {
             ([0.0; 3], [30.0 + 0.0025 * sample as f64, 0.0, 0.0])
         });
+        // Two ten-thousandths of a stud over the clip, 100 times float noise,
+        // through a key at `key` that it plays `share` of float noise off
+        // without.
+        let bent = |key: usize, share: f64| {
+            joint(20, move |sample| {
+                let rise = if sample < key {
+                    sample as f64 / key as f64
+                } else {
+                    (19 - sample) as f64 / (19 - key) as f64
+                };
+                let slide = 0.0002 * sample as f64 / 19.0 + share * NOISE.translation * rise;
+                ([0.0, slide - 0.0019, 0.0], [0.0; 3])
+            })
+        };
         for origin in [Origin::Unknown, Origin::Keys, Origin::Curves] {
             let keys_at = |samples: &Samples| -> Vec<usize> {
                 let (keys, _) = fit_joint(&mut Search::new(samples), &shared, origin);
@@ -2013,6 +2053,11 @@ mod tests {
             };
             assert_eq!(keys_at(&still), [0, 7, 13, 19]);
             assert_eq!(keys_at(&turning), [0, 19]);
+            assert_eq!(keys_at(&bent(13, 0.75)), [0, 13, 19]);
+            assert_eq!(keys_at(&bent(13, 0.25)), [0, 19]);
+            // A key where no other joint has one leaves the segment within
+            // half of float noise at the samples where they do.
+            assert_eq!(keys_at(&bent(10, 0.6)), [0, 19]);
         }
     }
 

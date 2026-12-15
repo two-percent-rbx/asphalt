@@ -1261,6 +1261,52 @@ fn converting_what_a_clip_keyed_by_hand_plays_gives_the_same_keys() {
     }
 }
 
+#[test]
+fn a_key_a_joint_plays_nearly_the_same_without_comes_back_where_others_are_keyed() {
+    // A Thigh that turns from key to key, and a Shin that slides two
+    // ten-thousandths of a stud through the same keyframes. Without its key
+    // at 87 the Shin plays that sample 0.0000018 studs off, within float
+    // noise, which a bake's rounding shows in one export and not the next.
+    let thigh_turns = [0.0, 0.03, 0.035, 0.02, 0.0];
+    let shin_slides = [-0.0017, -0.0019, -0.0019, -0.001_799_76, -0.0017];
+    let keys = |pose: &dyn Fn(usize) -> (Vec3, Vec3)| -> Vec<(usize, Vec3, Vec3, Easing)> {
+        [0, 34, 62, 87, 111]
+            .into_iter()
+            .enumerate()
+            .map(|(index, sample)| {
+                let (translation, vector) = pose(index);
+                (sample, translation, vector, Easing::Linear)
+            })
+            .collect()
+    };
+    let thigh = keys(&|index| ([0.0; 3], [thigh_turns[index], 0.0, 0.0]));
+    let shin = keys(&|index| ([0.0, shin_slides[index], 0.0], [0.0; 3]));
+    let scene = Scene {
+        fps: 60.0,
+        bones: vec![
+            bone("Root", None, vec![1, 2], None),
+            baked_bone("Thigh", Some(0), 60.0, 112, |sample| eased(&thigh, sample)),
+            baked_bone("Shin", Some(0), 60.0, 112, |sample| eased(&shin, sample)),
+        ],
+        is_looped: None,
+        priority: None,
+        held: Vec::new(),
+    };
+
+    let samples = |playback: &Playback, name: &str| -> Vec<i64> {
+        playback.keys[name]
+            .iter()
+            .map(|key| (playback.times[key.0] * scene.fps).round() as i64)
+            .collect()
+    };
+    let (playback, _) = written(&scene);
+    let (again, _) = written(&rebaked(&scene, &playback, 112));
+    for playback in [&playback, &again] {
+        assert_eq!(samples(playback, "Thigh"), [0, 34, 62, 87, 111]);
+        assert_eq!(samples(playback, "Shin"), [0, 34, 62, 87, 111]);
+    }
+}
+
 /// An Arm baked from Linear keys and a Dial that rests, then eases out over
 /// one-frame Linear keys that a Cubic Out from its rest plays within the
 /// tolerance, but not within float noise.
