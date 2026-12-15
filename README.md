@@ -202,7 +202,7 @@ The conversion knows nothing about the rig. Each bone (`LimbNode`) becomes a `Po
 -	Only binary FBX, version 7100 to 7700, is read.
 -	**Frame 0 is the rest.** The bones' rest is the pose the file was exported in, so export frames 0 to the end with the scene on frame 0 and the skeleton at rest there. The animation is frames 1 and on, up to the last key; frame 0 is never part of it.
 -	**Bones without animation curves aren't animated.** They're left out, apart from a bone an animated bone below it needs in the chain, which gets an identity pose of weight 0 so a lower-priority animation shows through. An upper-body clip leaves the legs unkeyed. From Blender, export with "All Bones" off and "Simplify" above 0 (say `0.000001`), as at 0 it writes curves for every bone.
--	Every frame is sampled, and then frames that are within 0.004 studs and 0.006 radians of a blend of their neighbours are dropped.
+-	Every frame is sampled, and each bone's keys are fitted to those samples. A key is kept only where the clip needs it to play within 0.00005 studs and 0.0001 radians of the samples. A bone that stays within 0.000002 studs and 0.000005 radians of its rest at every frame counts as unanimated.
 -	Bake the animation (Blender's "Bake Animation"), as cubic keys are read as linear.
 
 The clip's settings come from custom properties on a root bone or the node above it (in Blender, the armature object, exported with "Custom Properties" ticked):
@@ -211,6 +211,17 @@ The clip's settings come from custom properties on a root bone or the node above
 | --- | --- | --- |
 | `roblox_looped` | bool | `false` |
 | `roblox_priority` | an [AnimationPriority](https://create.roblox.com/docs/reference/engine/enums/AnimationPriority), by name (a string such as `"Action2"`) or by number (`3`) | `"Action"` |
+| `roblox_held` | string: bone names, comma-separated | none |
+| `roblox_nlerp` | bool | absent |
+
+A bool is `0` or `1` (or the string `"false"` or `"true"`); any other value is an error.
+
+-	`roblox_looped` sets whether the animation loops.
+-	`roblox_priority` sets the animation's priority.
+-	`roblox_held` names bones to hold at their rest in every keyframe, so they stay put over lower-priority animations. A name that isn't a bone in the file is an error.
+-	`roblox_nlerp` says whether the clip plays on Roblox's fast path, which blends two keys by nlerp (`1`), or on its normal path (`0`). Files exported from a KeyframeSequence carry it. When it is absent, Asphalt keys the clip for whichever of the two paths needs fewer poses.
+
+The full contract is in the omni-forge repo, at `tools/fbx/CONVERSION.md`.
 
 The lockfile keys an FBX animation by the KeyframeSequence it converts to, not by the FBX, so a change in how Asphalt converts it uploads it again. The conversion gives the same bytes every time.
 
