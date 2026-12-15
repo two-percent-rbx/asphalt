@@ -1557,6 +1557,30 @@ fn a_bake_that_names_the_fast_path_is_keyed_at_every_frame() {
     }
 }
 
+#[test]
+fn one_keyframe_stays_on_the_path_its_file_names() {
+    // A clip of one frame. Its key shapes nothing, and Roblox plays a
+    // sequence of one keyframe on the fast path when its poses are Linear.
+    let pose = |_| {
+        (
+            [0.1, 0.0, 0.0],
+            math::from_rotation_vector(&[0.3, 0.2, 0.1]),
+        )
+    };
+    let played = |is_nlerp: bool| {
+        let scene = Scene {
+            is_nlerp: Some(is_nlerp),
+            ..baked_scene(60.0, 1, pose)
+        };
+        let (playback, keyframes) = check_played(&scene);
+        assert_eq!(keyframes.len(), 1);
+        let easings: Vec<Easing> = playback.keys["Bone"].iter().map(|key| key.3).collect();
+        (playback.is_nlerp, easings)
+    };
+    assert_eq!(played(true), (true, vec![Easing::Linear]));
+    assert_eq!(played(false), (false, vec![Easing::CubicInOut]));
+}
+
 /// A KeyframeSequence's key: a sample, a translation, a rotation vector and
 /// an easing.
 type SequenceKey = (usize, Vec3, Vec3, Easing);
