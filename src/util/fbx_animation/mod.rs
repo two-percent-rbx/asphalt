@@ -306,8 +306,9 @@ impl<'a> Sampler<'a> {
 
 fn cframe(pose: &Pose) -> CFrame {
     let [x, y, z] = pose.translation.map(|value| value as f32);
+    let rotation = fit::written(&pose.rotation);
     let row = |row: usize| {
-        let [a, b, c] = pose.rotation[row].map(|value| value as f32);
+        let [a, b, c] = rotation[row].map(|value| value as f32);
         Vector3::new(a, b, c)
     };
 

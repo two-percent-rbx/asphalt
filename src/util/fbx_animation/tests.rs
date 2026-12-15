@@ -142,12 +142,14 @@ fn check_fixture(name: &str) -> f64 {
         for sample in 0..sampler.count {
             let time = key_time(sample, scene.fps);
             let pose = sampler.pose(index, sample);
+            let expected = math::quat_from_mat(&pose.rotation);
             let (translation, rotation) = playback.sample(&bone.name, time).unwrap();
             assert_near(
                 &bone.name,
                 time,
                 (&translation, &rotation),
-                (&pose.translation, &math::quat_from_mat(&pose.rotation)),
+                (&pose.translation, &expected),
+                playback.read_error(&expected),
             );
         }
     }
@@ -222,6 +224,7 @@ fn check_fixture(name: &str) -> f64 {
                     frame_time,
                     (&translation, &rotation),
                     (&expected.0, &expected.1),
+                    playback.read_error(&expected.1),
                 );
             }
         }
@@ -230,22 +233,43 @@ fn check_fixture(name: &str) -> f64 {
     worst
 }
 
-/// A CFrame's numbers as its translation and rotation.
-fn turn(numbers: &[f64; 12]) -> (Vec3, Quat) {
-    let rows = [
-        [numbers[3], numbers[4], numbers[5]],
-        [numbers[6], numbers[7], numbers[8]],
-        [numbers[9], numbers[10], numbers[11]],
-    ];
+/// A CFrame's numbers as its translation and its rotation matrix.
+fn rows(numbers: &[f64; 12]) -> (Vec3, Mat3) {
     (
         [numbers[0], numbers[1], numbers[2]],
-        math::quat_from_mat(&rows),
+        [
+            [numbers[3], numbers[4], numbers[5]],
+            [numbers[6], numbers[7], numbers[8]],
+            [numbers[9], numbers[10], numbers[11]],
+        ],
     )
 }
 
+/// A CFrame's numbers as its translation and rotation.
+fn turn(numbers: &[f64; 12]) -> (Vec3, Quat) {
+    let (translation, rows) = rows(numbers);
+    (translation, math::quat_from_mat(&rows))
+}
+
+/// How far Roblox's normal path reads a key written for `rotation` from it,
+/// in radians: its angle is read coarsely near no turn and near half a turn.
+fn read_error(rotation: &Quat) -> f64 {
+    let written = fit::written(&mat_from_quat(rotation));
+    let read = math::from_rotation_vector(&math::axis_angle(&written));
+    math::angle_between(&read, rotation)
+}
+
 /// Asserts that a played pose is within the thinning's tolerance of what it
-/// stands for: with the rounding, 0.0063 degrees and 0.00006 studs.
-fn assert_near(bone: &str, time: f64, played: (&Vec3, &Quat), expected: (&Vec3, &Quat)) {
+/// stands for: with the rounding, 0.0063 degrees and 0.00006 studs. Its
+/// rotation may be `read_error` radians further off, what a key there would
+/// be read off it.
+fn assert_near(
+    bone: &str,
+    time: f64,
+    played: (&Vec3, &Quat),
+    expected: (&Vec3, &Quat),
+    read_error: f64,
+) {
     let distance = math::length(&math::sub(played.0, expected.0));
     let angle = math::angle_between(played.1, expected.1);
     assert!(
@@ -253,23 +277,29 @@ fn assert_near(bone: &str, time: f64, played: (&Vec3, &Quat), expected: (&Vec3, 
         "{bone} at {time}: {distance} studs off"
     );
     assert!(
-        angle <= ROTATION_TOLERANCE + ROUNDING,
-        "{bone} at {time}: {angle} radians off"
+        angle <= ROTATION_TOLERANCE + ROUNDING + read_error,
+        "{bone} at {time}: {angle} radians off, with {read_error} for the read"
     );
 }
 
-/// A converted sequence played as Roblox plays one: a joint's keys are the
-/// poses of it with weight, a weight-0 pose is skipped, it holds before its
-/// first key and after its last, and it blends by rotation vector. A sequence
+/// A converted sequence played as Roblox plays one, as measured in Studio. A
+/// joint's keys are the poses of it with weight, and a weight-0 pose is
+/// skipped. It is at rest before its first key and holds after its last. A
+/// key's rotation is read from its matrix as G3D's `Matrix3::toAxisAngle`
+/// reads one, and two keys blend by rotation vector, the one that turns
+/// further taken the other way round its axis when that is nearer. A sequence
 /// that keys every joint in every keyframe or in none, is all Linear and has
-/// every gap between keyframes within 5% of the mean gap blends by nlerp
-/// instead, with its keyframes played evenly spaced.
+/// every gap between keyframes within 5% of the mean gap reads each key as
+/// its matrix's quaternion and blends by nlerp instead, with its keyframes
+/// played evenly spaced.
 struct Playback {
     /// When each keyframe plays.
     times: Vec<f64>,
     keys: BTreeMap<String, Vec<(usize, Vec3, Quat, Easing)>>,
     is_nlerp: bool,
 }
+
+const REST: (Vec3, Quat) = ([0.0; 3], [1.0, 0.0, 0.0, 0.0]);
 
 impl Playback {
     /// The playback of `sequence`, and each keyframe's time and poses.
@@ -286,15 +316,15 @@ impl Playback {
             keyframes.push((time, poses));
         }
 
-        let mut keys: BTreeMap<String, Vec<(usize, Vec3, Quat, Easing)>> = BTreeMap::new();
+        let mut matrices: BTreeMap<String, Vec<(usize, Vec3, Mat3, Easing)>> = BTreeMap::new();
         let mut is_linear = true;
         for (index, (_, poses)) in keyframes.iter().enumerate() {
             for pose in poses {
                 is_linear &= pose.easing.is_linear();
-                let entry = keys.entry(pose.name.clone()).or_default();
+                let entry = matrices.entry(pose.name.clone()).or_default();
                 if pose.weight > 0.0 {
-                    let (translation, rotation) = turn(&pose.numbers);
-                    entry.push((index, translation, rotation, pose.easing));
+                    let (translation, rows) = rows(&pose.numbers);
+                    entry.push((index, translation, rows, pose.easing));
                 }
             }
         }
@@ -302,7 +332,7 @@ impl Playback {
         let mut times: Vec<f64> = keyframes.iter().map(|(time, _)| f64::from(*time)).collect();
         let mean = (times[times.len() - 1] - times[0]) / (times.len() - 1).max(1) as f64;
         let is_nlerp = is_linear
-            && keys
+            && matrices
                 .values()
                 .all(|keys| keys.is_empty() || keys.len() == times.len())
             && times
@@ -314,6 +344,25 @@ impl Playback {
                 *time = start + index as f64 * mean;
             }
         }
+        let read = |rows: &Mat3| {
+            if is_nlerp {
+                math::quat_from_mat(rows)
+            } else {
+                math::from_rotation_vector(&math::axis_angle(rows))
+            }
+        };
+        let keys = matrices
+            .into_iter()
+            .map(|(name, keys)| {
+                let keys = keys
+                    .into_iter()
+                    .map(|(index, translation, rows, easing)| {
+                        (index, translation, read(&rows), easing)
+                    })
+                    .collect();
+                (name, keys)
+            })
+            .collect();
 
         (
             Self {
@@ -328,8 +377,8 @@ impl Playback {
     fn sample(&self, name: &str, time: f64) -> Option<(Vec3, Quat)> {
         let keys = self.keys.get(name)?;
         let (first, last) = (keys.first()?, keys.last()?);
-        if time <= self.times[first.0] {
-            return Some((first.1, first.2));
+        if time < self.times[first.0] {
+            return Some(REST);
         }
         if time >= self.times[last.0] {
             return Some((last.1, last.2));
@@ -337,22 +386,29 @@ impl Playback {
 
         let pair = keys
             .windows(2)
-            .find(|pair| time <= self.times[pair[1].0])
+            .find(|pair| time < self.times[pair[1].0])
             .unwrap();
         let (from, to) = (&pair[0], &pair[1]);
         let (start, end) = (self.times[from.0], self.times[to.0]);
         let alpha = from.3.ease((time - start) / (end - start));
-        let to_rotation = math::same_side(&from.2, &to.2);
         let rotation = if self.is_nlerp {
-            math::nlerp(&from.2, &to_rotation, alpha)
+            math::nlerp(&from.2, &math::same_side(&from.2, &to.2), alpha)
         } else {
-            math::from_rotation_vector(&math::lerp(
-                &math::rotation_vector(&from.2),
-                &math::rotation_vector(&to_rotation),
-                alpha,
-            ))
+            let ways = |rotation: &Quat| math::both_ways(&math::rotation_vector(rotation));
+            let (from, to) = math::nearer_ways(&ways(&from.2), &ways(&to.2));
+            math::from_rotation_vector(&math::lerp(&from, &to, alpha))
         };
         Some((math::lerp(&from.1, &to.1, alpha), rotation))
+    }
+
+    /// How far a key written for `rotation` is read from it on the path the
+    /// sequence takes: the nlerp path reads a key's quaternion, which
+    /// float32 keeps finely.
+    fn read_error(&self, rotation: &Quat) -> f64 {
+        if self.is_nlerp {
+            return 0.0;
+        }
+        read_error(rotation)
     }
 }
 
@@ -543,6 +599,39 @@ fn check_played_against(
     scene: &Scene,
     expected: impl Fn(usize, f64) -> (Vec3, Quat),
 ) -> (Playback, Vec<(f32, Vec<DecodedPose>)>) {
+    check_played_with(scene, expected, Playback::read_error)
+}
+
+/// `check_played` with nothing allowed for the read of a key: from every key
+/// of the scene's clip, some segment is within the tolerance.
+fn check_played_within_tolerance(scene: &Scene) -> (Playback, Vec<(f32, Vec<DecodedPose>)>) {
+    let sampler = Sampler::new(scene).unwrap();
+    let pose = |bone: usize, sample: usize| {
+        let pose = sampler.pose(bone, sample);
+        (pose.translation, math::quat_from_mat(&pose.rotation))
+    };
+    check_played_with(
+        scene,
+        |bone, sample| {
+            let from = pose(bone, sample.floor() as usize);
+            let to = pose(bone, sample.ceil() as usize);
+            let alpha = sample.fract();
+            (
+                math::lerp(&from.0, &to.0, alpha),
+                math::nlerp(&from.1, &math::same_side(&from.1, &to.1), alpha),
+            )
+        },
+        |_, _| 0.0,
+    )
+}
+
+/// `check_played_against`, with `read_error` how far off its rotation a key
+/// may be read: a played rotation may be that much further off.
+fn check_played_with(
+    scene: &Scene,
+    expected: impl Fn(usize, f64) -> (Vec3, Quat),
+    read_error: impl Fn(&Playback, &Quat) -> f64,
+) -> (Playback, Vec<(f32, Vec<DecodedPose>)>) {
     let count = Sampler::new(scene).unwrap().count;
     let (playback, keyframes) = written(scene);
 
@@ -556,12 +645,18 @@ fn check_played_against(
                 continue;
             }
             let (translation, rotation) = playback.sample(&bone.name, time).unwrap();
-            let expected = expected(index, sample);
+            let expected_pose = expected(index, sample);
+            // Between two samples, a share of what each one's key is read off.
+            let read_error = |whole: f64| read_error(&playback, &expected(index, whole).1);
+            let share = sample.fract();
+            let read_error =
+                read_error(sample.floor()) * (1.0 - share) + read_error(sample.ceil()) * share;
             assert_near(
                 &bone.name,
                 time,
                 (&translation, &rotation),
-                (&expected.0, &expected.1),
+                (&expected_pose.0, &expected_pose.1),
+                read_error,
             );
         }
     }
@@ -761,6 +856,54 @@ fn eased_keys_come_back_as_they_were() {
     );
 }
 
+/// Segments between keys that turn past a third of a turn, where one of the
+/// two goes the other way round its axis, through half a turn, and into and
+/// out of a key at half a turn.
+const TURNED_KEYS: [(usize, Vec3, Vec3, Easing); 7] = [
+    (0, [0.0, 0.0, 0.0], [2.9, 0.0, 0.0], Easing::CubicInOut),
+    (40, [0.0, 0.5, 0.0], [-0.5, 2.8, 0.3], Easing::Linear),
+    (80, [0.25, 0.0, 0.0], [0.0, 0.0, 3.1], Easing::CubicOut),
+    (120, [0.0, 0.0, 0.0], [0.0, 0.0, -3.1], Easing::CubicIn),
+    (160, [0.0, 0.0, 0.5], [2.1, -2.1, 0.0], Easing::Linear),
+    (
+        200,
+        [0.0, 0.0, 0.0],
+        [0.0, std::f64::consts::PI, 0.0],
+        Easing::Linear,
+    ),
+    (240, [0.0, 0.0, 0.0], [1.0, 0.5, 0.0], Easing::Linear),
+];
+
+#[test]
+fn keys_turned_past_a_third_of_a_turn_come_back_as_they_were() {
+    let scene = baked_scene(120.0, 241, |sample| eased(&TURNED_KEYS, sample));
+    let (playback, keyframes) =
+        check_played_against(&scene, |_, sample| eased(&TURNED_KEYS, sample));
+    let times: Vec<f32> = keyframes.iter().map(|(time, _)| *time).collect();
+    let expected: Vec<f32> = TURNED_KEYS
+        .map(|key| (key.0 as f64 / 120.0) as f32)
+        .to_vec();
+    assert_eq!(times, expected);
+    let easings: Vec<Easing> = playback.keys["Bone"].iter().map(|key| key.3).collect();
+    assert_eq!(easings[..6], TURNED_KEYS.map(|key| key.3)[..6]);
+}
+
+#[test]
+fn every_joint_is_keyed_in_the_first_keyframe() {
+    // Before its first key a joint is at rest, and doesn't hold that key.
+    for scene in [
+        test_scene(),
+        spinning_scene(),
+        easing_out_scene(),
+        eased_scene(),
+    ] {
+        let (playback, _) = written(&scene);
+        for (name, keys) in &playback.keys {
+            assert!(keys.first().is_none_or(|key| key.0 == 0), "{name}");
+        }
+    }
+}
+
 #[test]
 fn converting_what_a_conversion_plays_gives_the_same_keys() {
     let scene = eased_scene();
@@ -795,6 +938,16 @@ fn swaying_scene(degrees: f64, studs: f64) -> Scene {
     })
 }
 
+/// Four seconds of a bone easing out of its rest, `degrees` about X at its
+/// furthest, and back: curves keyed by hand, baked at every frame.
+fn easing_out_of_rest_scene(degrees: f64) -> Scene {
+    baked_scene(60.0, 240, |sample| {
+        let eased = (1.0 - (sample / 239.0 * std::f64::consts::TAU).cos()) / 2.0;
+        let turn = degrees.to_radians() * eased;
+        ([0.0; 3], math::from_rotation_vector(&[turn, 0.0, 0.0]))
+    })
+}
+
 /// Sways that only the turn's tolerance holds back, then ones that the
 /// slide's does.
 const SWAYS: [(f64, f64); 4] = [(0.5, 0.0), (2.0, 0.0), (0.5, 0.02), (2.0, 0.02)];
@@ -812,6 +965,41 @@ fn a_slow_sway_keyed_by_hand_is_thinned_to_the_tolerance() {
             keyframes.len()
         );
     }
+}
+
+#[test]
+fn a_joint_easing_out_of_rest_is_not_keyed_at_every_frame() {
+    // A frame after its rest the bone has turned 0.008 degrees, which a key
+    // plays as no turn: further off than the tolerance, as every segment
+    // past it is.
+    let (playback, keyframes) = check_played(&easing_out_of_rest_scene(45.0));
+    assert!(!playback.is_nlerp);
+    assert!(keyframes.len() <= 180, "{} keyframes", keyframes.len());
+}
+
+#[test]
+fn nothing_is_allowed_for_the_read_where_a_segment_is_within_the_tolerance() {
+    // Slowly enough out of its rest for a segment from there to reach past
+    // where a key is read 0.01 degrees off.
+    for degrees in [0.5, 2.0] {
+        check_played_within_tolerance(&easing_out_of_rest_scene(degrees));
+    }
+}
+
+#[test]
+fn a_joint_wobbling_where_every_key_is_read_as_rest_is_keyed_at_its_ends() {
+    // From 0.0065 to 0.0125 degrees, further from its rest than the
+    // tolerance.
+    let scene = baked_scene(60.0, 120, |sample| {
+        let degrees = 0.0095 + 0.003 * (sample / 7.0).sin();
+        (
+            [0.0; 3],
+            math::from_rotation_vector(&[degrees.to_radians(), 0.0, 0.0]),
+        )
+    });
+    let (playback, keyframes) = check_played(&scene);
+    assert!(!playback.is_nlerp);
+    assert_eq!(keyframes.len(), 2);
 }
 
 #[test]

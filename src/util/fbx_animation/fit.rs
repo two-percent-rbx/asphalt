@@ -1,24 +1,28 @@
 //! Fits Roblox keys to each joint's samples, against how Roblox plays a
 //! KeyframeSequence, as measured in Studio:
 //!
-//! - A joint's keys are the poses of it with a weight above 0. It holds before
-//!   its first key and after its last.
+//! - A joint's keys are the poses of it with a weight above 0. It is at rest
+//!   before its first key and holds after its last.
 //! - The first key's easing shapes each segment. Pose `In` is TweenService's
 //!   `Out` (it starts fast), and Pose `Out` is TweenService's `In`.
-//! - The translation is lerped. The rotation is blended as a rotation vector:
-//!   the second key's quaternion is put on the first's side, each key's axis
-//!   times angle (the angle up to 360 degrees) is lerped, and turned back.
+//! - The translation is lerped. The rotation is blended as a rotation vector,
+//!   the axis times the angle. A key's vector is read from its CFrame's
+//!   float32 matrix as G3D's `Matrix3::toAxisAngle` reads one, the angle from
+//!   the trace, so it turns half a turn at most. Of two keys, the one that
+//!   turns further is taken the other way round its axis, its angle less a
+//!   whole turn, when that brings the two vectors nearer. The vectors are
+//!   then lerped and turned back.
 //! - A sequence that is all Linear, keys every joint in every keyframe or in
 //!   none, and has every gap between keyframes within 5% of the mean gap
-//!   takes a fast path: it blends its quaternions by nlerp instead, and plays
-//!   its keyframes evenly spaced, whatever their times. A gap 6% off the mean
-//!   keeps it off that path.
+//!   takes a fast path: it reads each key as its matrix's quaternion, blends
+//!   the quaternions by nlerp, and plays its keyframes evenly spaced, whatever
+//!   their times. A gap 6% off the mean keeps it off that path.
 
 use super::{
     Pose,
-    math::{self, Quat, Vec3},
+    math::{self, Mat3, Quat, Vec3},
 };
-use std::{cmp::Ordering, collections::BTreeMap, num::NonZero, thread};
+use std::{cmp::Ordering, collections::BTreeMap, num::NonZero, sync::LazyLock, thread};
 
 /// A played pose may be this far from the sample it stands for, in the units
 /// of the bones' translation (studs).
@@ -39,6 +43,9 @@ struct Tolerance {
     rotation: f64,
     /// Whether the segment must also be near between samples.
     is_between_checked: bool,
+    /// Whether a played rotation may be further from a sample by what a key
+    /// at that sample is read off it (`Samples::tolerance_at`).
+    is_read_allowed: bool,
 }
 
 /// A segment only near the samples, not the one they were baked from, must
@@ -47,6 +54,18 @@ const TOLERANCE: Tolerance = Tolerance {
     translation: TRANSLATION_TOLERANCE,
     rotation: ROTATION_TOLERANCE,
     is_between_checked: true,
+    is_read_allowed: false,
+};
+
+/// `TOLERANCE` from a key that no segment leaves within it. Roblox reads a
+/// key's angle coarsely near no turn and near half a turn (`written`), up to
+/// 0.02 degrees off, so a joint easing out of rest passes samples that no
+/// key plays within the tolerance. A segment may then be further from a
+/// sample by what a key at that sample would be read off it, as a key at
+/// every frame would play it.
+const READ_TOLERANCE: Tolerance = Tolerance {
+    is_read_allowed: true,
+    ..TOLERANCE
 };
 
 /// How far a pose moves in float32, baked to an FBX's Euler angles and read
@@ -58,7 +77,84 @@ const NOISE: Tolerance = Tolerance {
     translation: 0.000002,
     rotation: 0.000005,
     is_between_checked: false,
+    is_read_allowed: false,
 };
+
+/// A key read this near its rotation, in radians, is written as it is.
+const FINE_READ: f64 = NOISE.rotation / 10.0;
+
+/// Every way to step the three entries of a matrix's diagonal by up to two
+/// float32 values each, the fewest steps first.
+static NUDGES: LazyLock<Vec<[i8; 3]>> = LazyLock::new(|| {
+    const STEPS: [i8; 5] = [0, -1, 1, -2, 2];
+    let mut nudges: Vec<[i8; 3]> = STEPS
+        .iter()
+        .flat_map(|&x| STEPS.iter().flat_map(move |&y| STEPS.map(|z| [x, y, z])))
+        .filter(|nudge| *nudge != [0; 3])
+        .collect();
+    nudges.sort_by_key(|nudge| nudge.iter().map(|steps| steps.unsigned_abs()).sum::<u8>());
+    nudges
+});
+
+/// `matrix`, of float32 entries, with each entry of its diagonal stepped by
+/// as many float32 values, or `None` when one would pass 1.
+fn nudged(matrix: &Mat3, nudge: &[i8; 3]) -> Option<Mat3> {
+    let mut nudged = *matrix;
+    for (index, &steps) in nudge.iter().enumerate() {
+        let mut entry = matrix[index][index] as f32;
+        for _ in 0..steps.unsigned_abs() {
+            entry = if steps > 0 {
+                entry.next_up()
+            } else {
+                entry.next_down()
+            };
+        }
+        if entry.abs() > 1.0 {
+            return None;
+        }
+        nudged[index][index] = f64::from(entry);
+    }
+    Some(nudged)
+}
+
+/// The float32 matrix a key's rotation is written as, for Roblox's normal
+/// path to read it as near the rotation as it can. That path reads the angle
+/// from the trace, which float32 keeps coarsely near no turn and near half a
+/// turn: the angles it can read are 0, 0.028 and 0.04 degrees, then 0.004
+/// apart at 0.1 degrees and 0.0004 apart at 1 degree. The rotation's own
+/// entries in float32 can read as the angle a step along from the nearest,
+/// so their diagonal is stepped to the trace that reads nearest. A key that
+/// Roblox read from one sequence is then read the same from the next.
+pub fn written(rotation: &Mat3) -> Mat3 {
+    let rounded = rotation.map(|row| row.map(|value| f64::from(value as f32)));
+    let exact = math::quat_from_mat(rotation);
+    let read_error = |matrix: &Mat3| {
+        let read = math::from_rotation_vector(&math::axis_angle(matrix));
+        math::angle_between(&read, &exact)
+    };
+    let mut best = (read_error(&rounded), rounded);
+    if best.0 <= FINE_READ {
+        return rounded;
+    }
+    // The angle read depends on the trace alone, so one matrix of each trace
+    // is tried.
+    let mut cosines = vec![math::trace_cosine(&rounded)];
+    for nudge in NUDGES.iter() {
+        let Some(candidate) = nudged(&rounded, nudge) else {
+            continue;
+        };
+        let cosine = math::trace_cosine(&candidate);
+        if cosines.contains(&cosine) {
+            continue;
+        }
+        cosines.push(cosine);
+        let error = read_error(&candidate);
+        if error < best.0 {
+            best = (error, candidate);
+        }
+    }
+    best.1
+}
 
 /// A Pose's `EasingStyle` and `EasingDirection`. Linear's direction shapes
 /// nothing, but a clip baked from a KeyframeSequence keeps it.
@@ -202,17 +298,6 @@ impl Turn {
         }
     }
 
-    /// The pose as Roblox reads it back from the float32 CFrame written. The
-    /// quaternion's sign, which decides the way a rotation vector blend turns,
-    /// is the one Roblox finds from those numbers.
-    pub fn played(pose: &Pose) -> Self {
-        let round = |value: f64| f64::from(value as f32);
-        Self {
-            translation: pose.translation.map(round),
-            rotation: math::quat_from_mat(&pose.rotation.map(|row| row.map(round))),
-        }
-    }
-
     fn is_near(&self, other: &Turn, tolerance: Tolerance) -> bool {
         math::length(&math::sub(&self.translation, &other.translation)) <= tolerance.translation
             && math::angle_between(&self.rotation, &other.rotation) <= tolerance.rotation
@@ -229,10 +314,15 @@ impl Turn {
 /// One joint's samples, exact and as Roblox reads them back once written.
 pub struct Samples {
     exact: Vec<Turn>,
+    /// Each as the normal path reads it back from the float32 CFrame written.
     played: Vec<Turn>,
-    /// Each played rotation as a rotation vector, and its negation as one: a
-    /// segment blends to whichever is on its first key's side.
+    /// Each played rotation as a rotation vector, both ways round its axis: a
+    /// segment blends between the ways Roblox takes its two keys.
     vectors: Vec<[Vec3; 2]>,
+    /// Each rotation as the fast path reads it back from the same CFrame.
+    nlerped: Vec<Quat>,
+    /// How far each played rotation is from the exact one, in radians.
+    read_errors: Vec<f64>,
     /// How far each played pose is from the exact sample before it.
     behind: Vec<Distance>,
     /// How far each `BLOCK` of exact samples strays from its first, at most.
@@ -261,15 +351,23 @@ const SLACK: Distance = Distance {
 
 impl Samples {
     pub fn new(poses: impl Iterator<Item = Pose>) -> Self {
-        let (exact, played): (Vec<Turn>, Vec<Turn>) = poses
-            .map(|pose| (Turn::exact(&pose), Turn::played(&pose)))
-            .unzip();
-        let vectors = played
+        let (mut exact, mut played) = (Vec::new(), Vec::new());
+        let (mut vectors, mut nlerped) = (Vec::new(), Vec::new());
+        for pose in poses {
+            let written = written(&pose.rotation);
+            let vector = math::axis_angle(&written);
+            exact.push(Turn::exact(&pose));
+            played.push(Turn {
+                translation: pose.translation.map(|value| f64::from(value as f32)),
+                rotation: math::from_rotation_vector(&vector),
+            });
+            vectors.push(math::both_ways(&vector));
+            nlerped.push(math::quat_from_mat(&written));
+        }
+        let read_errors = played
             .iter()
-            .map(|turn| {
-                [turn.rotation, turn.rotation.map(|x| -x)]
-                    .map(|rotation| math::rotation_vector(&rotation))
-            })
+            .zip(&exact)
+            .map(|(played, exact)| math::angle_between(&played.rotation, &exact.rotation))
             .collect();
         let behind = played
             .iter()
@@ -289,6 +387,8 @@ impl Samples {
             exact,
             played,
             vectors,
+            nlerped,
+            read_errors,
             behind,
             spreads,
         }
@@ -313,32 +413,46 @@ impl Samples {
         })
     }
 
-    /// Whether the key at `last` is blended to as its negation, the one on
-    /// the side of the key at `first`.
-    fn is_flipped(&self, first: usize, last: usize) -> bool {
-        math::dot(&self.played[first].rotation, &self.played[last].rotation) < 0.0
+    /// `tolerance` for a pose the normal path plays at `time`, in samples.
+    /// Where the read is allowed for, the rotation may be further off by what
+    /// a key there is read off its sample, and between two samples by that
+    /// share of each one's.
+    fn tolerance_at(&self, tolerance: Tolerance, time: f64) -> Tolerance {
+        if !tolerance.is_read_allowed {
+            return tolerance;
+        }
+        let sample = time as usize;
+        let next = (sample + 1).min(self.exact.len() - 1);
+        let share = time - sample as f64;
+        let read_error = self.read_errors[sample] * (1.0 - share) + self.read_errors[next] * share;
+        Tolerance {
+            rotation: tolerance.rotation + read_error,
+            ..tolerance
+        }
+    }
+
+    /// The rotation vectors the normal path lerps between keys at two samples.
+    fn ways(&self, first: usize, last: usize) -> (Vec3, Vec3) {
+        math::nearer_ways(&self.vectors[first], &self.vectors[last])
     }
 
     /// What Roblox plays between keys at two samples.
     fn segment(&self, first: usize, last: usize, blend: Blend) -> Segment {
-        let (from, to) = (self.played[first], self.played[last]);
-        let is_flipped = self.is_flipped(first, last);
         Segment {
-            from,
-            to: Turn {
-                translation: to.translation,
-                rotation: if is_flipped {
-                    to.rotation.map(|x| -x)
-                } else {
-                    to.rotation
-                },
+            translations: (
+                self.played[first].translation,
+                self.played[last].translation,
+            ),
+            rotations: match blend {
+                Blend::RotationVector => {
+                    let (from, to) = self.ways(first, last);
+                    Rotations::Vectors(from, to)
+                }
+                Blend::Nlerp => {
+                    let from = self.nlerped[first];
+                    Rotations::Quaternions(from, math::same_side(&from, &self.nlerped[last]))
+                }
             },
-            vectors: (blend == Blend::RotationVector).then(|| {
-                (
-                    self.vectors[first][0],
-                    self.vectors[last][usize::from(is_flipped)],
-                )
-            }),
         }
     }
 
@@ -347,13 +461,13 @@ impl Samples {
     /// plays at a share of the way is no farther than that share of this
     /// from the first key, in studs and in radians.
     fn chord(&self, first: usize, last: usize) -> Distance {
-        let to = &self.vectors[last][usize::from(self.is_flipped(first, last))];
+        let (from, to) = self.ways(first, last);
         Distance {
             translation: math::length(&math::sub(
                 &self.played[last].translation,
                 &self.played[first].translation,
             )),
-            rotation: math::length(&math::sub(to, &self.vectors[first][0])),
+            rotation: math::length(&math::sub(&to, &from)),
         }
     }
 
@@ -371,9 +485,13 @@ impl Samples {
     fn can_reach(&self, first: usize, last: usize, ahead: Distance, tolerance: Tolerance) -> bool {
         let share = Easing::CubicIn.ease(1.0 / (last - first) as f64);
         let chord = self.chord(first, last);
-        let needed = ahead.max(self.behind[last]);
-        needed.translation - tolerance.translation <= share * chord.translation + SLACK.translation
-            && needed.rotation - tolerance.rotation <= share * chord.rotation + SLACK.rotation
+        let behind = self.behind[last];
+        let allowed = |sample: usize| self.tolerance_at(tolerance, sample as f64).rotation;
+        let translation = ahead.translation.max(behind.translation) - tolerance.translation;
+        let rotation =
+            (ahead.rotation - allowed(first + 1)).max(behind.rotation - allowed(last - 1));
+        translation <= share * chord.translation + SLACK.translation
+            && rotation <= share * chord.rotation + SLACK.rotation
     }
 
     /// The last sample up to which every exact one from `first` on is within
@@ -413,39 +531,49 @@ pub enum Blend {
 
 /// What Roblox plays between two keys.
 pub struct Segment {
-    from: Turn,
-    to: Turn,
-    vectors: Option<(Vec3, Vec3)>,
+    translations: (Vec3, Vec3),
+    rotations: Rotations,
+}
+
+/// A segment's two rotations, as its path blends them.
+enum Rotations {
+    /// Rotation vectors, lerped.
+    Vectors(Vec3, Vec3),
+    /// Quaternions, the second on the first's side, lerped and normalised.
+    Quaternions(Quat, Quat),
 }
 
 impl Segment {
-    /// What Roblox plays between two keys that aren't a clip's samples.
+    /// What Roblox plays between two keys that aren't a clip's samples, each
+    /// with its rotation as the path reads it.
     #[cfg(test)]
     pub fn new(from: &Turn, to: &Turn, blend: Blend) -> Self {
-        let to = Turn {
-            translation: to.translation,
-            rotation: math::same_side(&from.rotation, &to.rotation),
+        let rotations = match blend {
+            Blend::RotationVector => {
+                let ways = |turn: &Turn| math::both_ways(&math::rotation_vector(&turn.rotation));
+                let (from, to) = math::nearer_ways(&ways(from), &ways(to));
+                Rotations::Vectors(from, to)
+            }
+            Blend::Nlerp => {
+                Rotations::Quaternions(from.rotation, math::same_side(&from.rotation, &to.rotation))
+            }
         };
-        let vectors = (blend == Blend::RotationVector).then(|| {
-            (
-                math::rotation_vector(&from.rotation),
-                math::rotation_vector(&to.rotation),
-            )
-        });
         Self {
-            from: *from,
-            to,
-            vectors,
+            translations: (from.translation, to.translation),
+            rotations,
         }
     }
 
     /// The pose at `alpha`, already eased.
     pub fn at(&self, alpha: f64) -> Turn {
+        let (from, to) = &self.translations;
         Turn {
-            translation: math::lerp(&self.from.translation, &self.to.translation, alpha),
-            rotation: match &self.vectors {
-                Some((from, to)) => math::from_rotation_vector(&math::lerp(from, to, alpha)),
-                None => math::nlerp(&self.from.rotation, &self.to.rotation, alpha),
+            translation: math::lerp(from, to, alpha),
+            rotation: match &self.rotations {
+                Rotations::Vectors(from, to) => {
+                    math::from_rotation_vector(&math::lerp(from, to, alpha))
+                }
+                Rotations::Quaternions(from, to) => math::nlerp(from, to, alpha),
             },
         }
     }
@@ -475,12 +603,18 @@ fn plays_near(samples: &Samples, segment: &Segment, span: &Try) -> bool {
         first,
         last,
         easing,
+        blend,
         tolerance,
-        ..
     } = *span;
     let span = (last - first) as f64;
+    // The fast path reads a key's quaternion, which float32 keeps finely.
+    let tolerance_at = |time: f64| match blend {
+        Blend::RotationVector => samples.tolerance_at(tolerance, time),
+        Blend::Nlerp => tolerance,
+    };
     let is_near_at = |middle: usize| {
         let alpha = easing.ease((middle - first) as f64 / span);
+        let tolerance = tolerance_at(middle as f64);
         segment.at(alpha).is_near(&samples.exact[middle], tolerance)
     };
     let is_near_between = |middle: usize| {
@@ -489,6 +623,7 @@ fn plays_near(samples: &Samples, segment: &Segment, span: &Try) -> bool {
             .zip(samples.between(middle))
             .all(|(offset, target)| {
                 let alpha = easing.ease((middle - first) as f64 / span + offset / span);
+                let tolerance = tolerance_at(middle as f64 + offset);
                 segment.at(alpha).is_near(&target, tolerance)
             })
     };
@@ -609,7 +744,8 @@ struct Search<'a> {
     exact: BTreeMap<usize, Box<[(u16, Easings)]>>,
     /// Each sample's farthest end within float noise.
     farthest: Vec<Found>,
-    /// Each sample's farthest end within the tolerance.
+    /// Each sample's farthest end within the tolerance, or with the read
+    /// allowed for when there is none.
     approximate: Vec<Found>,
 }
 
@@ -664,7 +800,11 @@ impl<'a> Search<'a> {
 
     fn farthest_approximate(&mut self, first: usize) -> Option<Key> {
         let samples = self.samples;
-        self.approximate[first].get(first, || ends(samples, first, TOLERANCE).next())
+        self.approximate[first].get(first, || {
+            ends(samples, first, TOLERANCE)
+                .next()
+                .or_else(|| ends(samples, first, READ_TOLERANCE).next())
+        })
     }
 
     /// How near the samples the candidate's segment from `first` and the one
@@ -1028,7 +1168,7 @@ pub fn fit(joints: &[Samples], count: usize) -> Fitted {
                     last: pair[1].0,
                     easing: preferred(pair[0].1),
                     blend: Blend::RotationVector,
-                    tolerance: TOLERANCE,
+                    tolerance: READ_TOLERANCE,
                 };
                 is_near(samples, &segment)
             })
@@ -1292,6 +1432,7 @@ mod tests {
         let fits = |easing: Easing| {
             let is_near_at = |time: f64, target: &Turn| {
                 let alpha = easing.ease(time / span);
+                let tolerance = samples.tolerance_at(tolerance, first as f64 + time);
                 segment.at(alpha).is_near(target, tolerance)
             };
             (first + 1..last)
@@ -1321,7 +1462,7 @@ mod tests {
     fn the_search_finds_the_ends_that_trying_every_segment_does() {
         for (index, samples) in joints().iter().enumerate() {
             let count = samples.exact.len();
-            for tolerance in [NOISE, TOLERANCE] {
+            for tolerance in [NOISE, TOLERANCE, READ_TOLERANCE] {
                 for first in (0..count).step_by(3) {
                     let found: Vec<Key> = ends(samples, first, tolerance).collect();
                     let plain: Vec<Key> = (first + 2..count)
@@ -1451,6 +1592,100 @@ mod tests {
             let at: Vec<usize> = keys.iter().map(|key| key.0).collect();
             assert_eq!(at, [0, 10, 11, 19], "joint {index}");
         }
+    }
+
+    /// The matrix of a rotation vector.
+    fn matrix(vector: &Vec3) -> Mat3 {
+        let [w, x, y, z] = math::from_rotation_vector(vector);
+        [
+            [
+                1.0 - 2.0 * (y * y + z * z),
+                2.0 * (x * y - w * z),
+                2.0 * (x * z + w * y),
+            ],
+            [
+                2.0 * (x * y + w * z),
+                1.0 - 2.0 * (x * x + z * z),
+                2.0 * (y * z - w * x),
+            ],
+            [
+                2.0 * (x * z - w * y),
+                2.0 * (y * z + w * x),
+                1.0 - 2.0 * (x * x + y * y),
+            ],
+        ]
+    }
+
+    /// A thousand rotations about scattered axes, by angles spread from
+    /// `low` to `high` degrees.
+    fn turns(low: f64, high: f64) -> impl Iterator<Item = Mat3> {
+        (0..1000).map(move |turn| {
+            let axis = [1, 2, 3].map(|part| jitter(turn * 4 + part));
+            let degrees = low + (high - low) * (jitter(turn * 4) + 1.0) / 2.0;
+            let length = math::length(&axis);
+            matrix(&axis.map(|part| part / length * degrees.to_radians()))
+        })
+    }
+
+    #[test]
+    fn a_key_roblox_read_is_read_the_same_when_written_again() {
+        // Where the angle is read coarsely, and at half a turn, where the
+        // axis is read from the diagonal.
+        for (low, high) in [(0.01, 0.2), (0.2, 5.0), (180.0, 180.0)] {
+            for rotation in turns(low, high) {
+                let read = math::axis_angle(&written(&rotation));
+                let again = math::axis_angle(&written(&matrix(&read)));
+                let apart = math::angle_between(
+                    &math::from_rotation_vector(&read),
+                    &math::from_rotation_vector(&again),
+                );
+                assert!(
+                    apart < 0.000001,
+                    "{read:?} is read as {again:?}, {apart} radians off"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_key_is_written_as_its_rotation_with_the_diagonal_stepped() {
+        let read_error = |matrix: &Mat3, rotation: &Mat3| {
+            let read = math::from_rotation_vector(&math::axis_angle(matrix));
+            math::angle_between(&read, &math::quat_from_mat(rotation))
+        };
+        let step = |value: f32, steps: i8| {
+            (0..steps.unsigned_abs()).fold(value, |value, _| {
+                if steps > 0 {
+                    value.next_up()
+                } else {
+                    value.next_down()
+                }
+            })
+        };
+        for (low, high) in [(0.0, 5.0), (5.0, 175.0), (175.0, 180.0)] {
+            for rotation in turns(low, high) {
+                let written = written(&rotation);
+                let rounded = rotation.map(|row| row.map(|value| f64::from(value as f32)));
+                assert!(read_error(&written, &rotation) <= read_error(&rounded, &rotation));
+                for row in 0..3 {
+                    for column in 0..3 {
+                        let own = rotation[row][column] as f32;
+                        let entry = written[row][column] as f32;
+                        assert_eq!(f64::from(entry), written[row][column]);
+                        if row == column {
+                            assert!(
+                                (step(own, -2)..=step(own, 2)).contains(&entry),
+                                "{entry} is over two steps from {own}"
+                            );
+                            assert!(entry.abs() <= 1.0);
+                        } else {
+                            assert_eq!(entry, own);
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(written(&math::IDENTITY), math::IDENTITY);
     }
 
     #[test]
