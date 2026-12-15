@@ -2104,10 +2104,25 @@ fn the_path_a_file_names_is_read_from_roblox_nlerp() {
     assert_eq!(is_nlerp(None).unwrap(), None);
     assert_eq!(named(Property::I32(1)).unwrap(), Some(true));
     assert_eq!(named(Property::I32(0)).unwrap(), Some(false));
-    for value in [string("fast"), Property::F64(0.5)] {
+    assert_eq!(named(string("true")).unwrap(), Some(true));
+    assert_eq!(named(string("false")).unwrap(), Some(false));
+    let values = [
+        string("fast"),
+        Property::F64(0.5),
+        Property::I32(2),
+        Property::I64(-1),
+    ];
+    for value in values {
         let error = named(value).err().unwrap();
         assert!(error.to_string().contains("roblox_nlerp must be a bool"));
     }
+}
+
+#[test]
+fn a_looped_clip_is_read_from_0_or_1_only() {
+    let nodes = settings_fbx(Some(("roblox_looped", "bool", Property::I32(2))), None);
+    let error = scene::read(&nodes).err().unwrap();
+    assert!(error.to_string().contains("roblox_looped must be a bool"));
 }
 
 #[test]

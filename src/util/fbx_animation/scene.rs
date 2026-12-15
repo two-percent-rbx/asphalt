@@ -281,15 +281,13 @@ fn rotation_order(value: Option<i64>) -> anyhow::Result<[usize; 3]> {
     })
 }
 
-/// The bool custom property `name` holds.
+/// The bool custom property `name` holds: an int, 0 or 1, as Blender writes
+/// a bool, or the string `"false"` or `"true"`. Any other value is an error.
 fn read_bool(property: &Property, name: &str) -> anyhow::Result<bool> {
-    if let Some(value) = property.as_i64() {
-        return Ok(value != 0);
-    }
-    match property.as_bytes() {
-        Some(b"true") => Ok(true),
-        Some(b"false") => Ok(false),
-        _ => bail!("{name} must be a bool"),
+    match (property.as_i64(), property.as_bytes()) {
+        (Some(0), _) | (_, Some(b"false")) => Ok(false),
+        (Some(1), _) | (_, Some(b"true")) => Ok(true),
+        _ => bail!("{name} must be a bool: 0 or 1, or \"false\" or \"true\""),
     }
 }
 
