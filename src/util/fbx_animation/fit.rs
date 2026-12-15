@@ -335,10 +335,12 @@ const BETWEEN: [f64; 3] = [0.25, 0.5, 0.75];
 /// How many samples `Samples::spreads` measures together.
 const BLOCK: usize = 64;
 
-/// A joint holds still from a key while its samples stay within this share
-/// of the tolerance of the key's pose, and to a key within `CHORD_SHARE` of
-/// float noise of it. Every easing between two such keys then plays within
-/// the tolerance, and alike, with a tenth of it to spare for rounding.
+/// A joint is still from a key while its samples stay within this share of
+/// the tolerance of the key as it's read, or within this share of float
+/// noise of the key's own sample: a hold, which no key plays nearer than
+/// that one is read. To a key read within `CHORD_SHARE` of float noise of the
+/// first, every easing then plays the first key, and they play alike, with a
+/// tenth of the tolerance to spare for rounding.
 const STILL_SHARE: f64 = 0.5;
 const CHORD_SHARE: f64 = 0.4;
 
@@ -494,26 +496,33 @@ impl Samples {
             && rotation <= share * chord.rotation + SLACK.rotation
     }
 
-    /// The last sample up to which every exact one from `first` on is within
-    /// `STILL_SHARE` of `tolerance` of the key at `first`, and `first` when
-    /// its own isn't. A block that is still by its spread is passed whole.
+    /// The last sample up to which the joint is still from a key at `first`:
+    /// every exact sample is near the key as it's read, or the exact one at
+    /// `first` within float noise.
     fn still_until(&self, first: usize, tolerance: Tolerance) -> usize {
-        let key = &self.played[first];
-        let is_still = |distance: Distance| distance.is_within(tolerance, STILL_SHARE);
-        if !is_still(key.distance(&self.exact[first])) {
+        let held = self.near_until(first, &self.exact[first], NOISE);
+        held.max(self.near_until(first, &self.played[first], tolerance))
+    }
+
+    /// The last sample up to which every exact one from `first` on is within
+    /// `STILL_SHARE` of `tolerance` of `start`, and `first` when its own
+    /// isn't. A block that is near by its spread is passed whole.
+    fn near_until(&self, first: usize, start: &Turn, tolerance: Tolerance) -> usize {
+        let is_near = |distance: Distance| distance.is_within(tolerance, STILL_SHARE);
+        if !is_near(start.distance(&self.exact[first])) {
             return first;
         }
         let limit = self.limit(first);
         let mut sample = first;
         while sample < limit {
             let next = sample + 1;
-            let to_next = key.distance(&self.exact[next]);
-            let is_block_still = next.is_multiple_of(BLOCK)
+            let to_next = start.distance(&self.exact[next]);
+            let is_block_near = next.is_multiple_of(BLOCK)
                 && next + BLOCK - 1 <= limit
-                && is_still(to_next.plus(self.spreads[next / BLOCK]));
-            if is_block_still {
+                && is_near(to_next.plus(self.spreads[next / BLOCK]));
+            if is_block_near {
                 sample = next + BLOCK - 1;
-            } else if is_still(to_next) {
+            } else if is_near(to_next) {
                 sample = next;
             } else {
                 break;
@@ -651,9 +660,11 @@ fn is_alike_between(segment: &Segment, first: usize, last: usize, a: Easing, b: 
 /// take any, but over two samples Cubic InOut meets Linear at the middle one
 /// and only Linear is taken.
 ///
-/// `still_until` is the sample the joint holds still until from `first`
-/// (`Samples::still_until`). Up to there, keys the same within float noise
-/// take every easing, and no sample between them needs a look.
+/// `still_until` is the sample the joint is still until from `first`
+/// (`Samples::still_until`). Up to there, keys read the same within float
+/// noise take every easing, and no sample between them needs a look: they
+/// all play the first key. A hold is taken so however far off its sample
+/// that key is read, as no other key plays it nearer.
 fn fitting(
     samples: &Samples,
     first: usize,
@@ -693,7 +704,11 @@ fn ends(samples: &Samples, first: usize, tolerance: Tolerance) -> impl Iterator<
     let ahead = samples.played[first].distance(&samples.exact[limit.min(first + 1)]);
     (first + 2..=limit)
         .rev()
-        .filter(move |&last| samples.can_reach(first, last, ahead, tolerance))
+        // A hold's first key can be read too far off its sample to reach the
+        // next one.
+        .filter(move |&last| {
+            last <= still_until || samples.can_reach(first, last, ahead, tolerance)
+        })
         .map(move |last| {
             let easings = fitting(samples, first, last, tolerance, still_until);
             (last, easings)
@@ -1413,16 +1428,34 @@ mod tests {
             joint(COUNT, |sample| keyed(sample, &nudged)),
             // A hold whose ends score alike, then a sway no end fits.
             joint(COUNT, |sample| sway(sample.max(120), 20.0)),
+            // Held where a key is read 0.01 degrees off, then turned away.
+            joint(COUNT, |sample| {
+                let turned = sample.saturating_sub(100) as f64 * 0.05;
+                ([0.0; 3], [0.009 + turned, 0.0096, 0.0072])
+            }),
+            // Held where a key is read as rest, but for two samples that are
+            // read as rest from further off than the tolerance allows.
+            joint(COUNT, |sample| {
+                let degrees = if sample % 60 == 0 { 0.007 } else { 0.002 };
+                ([0.0; 3], [degrees, 0.0, 0.0])
+            }),
         ]
     }
 
-    /// `fitting` by trying every easing at every sample.
+    /// `fitting` by trying every easing at every sample, but for a hold.
     fn plain_fitting(
         samples: &Samples,
         first: usize,
         last: usize,
         tolerance: Tolerance,
     ) -> Easings {
+        let is_held = (first..=last).all(|sample| {
+            let moved = samples.exact[first].distance(&samples.exact[sample]);
+            moved.is_within(NOISE, STILL_SHARE)
+        });
+        if is_held && samples.chord(first, last).is_within(NOISE, CHORD_SHARE) {
+            return Easings::ALL;
+        }
         let segment = Segment::new(
             &samples.played[first],
             &samples.played[last],
@@ -1686,6 +1719,20 @@ mod tests {
             }
         }
         assert_eq!(written(&math::IDENTITY), math::IDENTITY);
+    }
+
+    #[test]
+    fn a_joint_held_where_a_key_is_read_coarsely_is_keyed_at_its_ends() {
+        // 0.015 degrees is read as no turn or as 0.028 degrees, either of
+        // them further off than the tolerance.
+        let samples = joint(100, |_| ([0.0; 3], [0.009, 0.0096, 0.0072]));
+        assert!(samples.read_errors[0] > TOLERANCE.rotation);
+        for origin in [Origin::Unknown, Origin::Keys, Origin::Curves] {
+            let (keys, evidence) = fit_joint(&mut Search::new(&samples), &BTreeMap::new(), origin);
+            let at: Vec<usize> = keys.iter().map(|key| key.0).collect();
+            assert_eq!(at, [0, 99]);
+            assert_eq!((evidence.keys, evidence.curves), (0, 0));
+        }
     }
 
     #[test]
