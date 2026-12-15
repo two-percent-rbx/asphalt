@@ -259,10 +259,24 @@ fn read_error(rotation: &Quat) -> f64 {
     math::angle_between(&read, rotation)
 }
 
-/// Asserts that a played pose is within the thinning's tolerance of what it
-/// stands for: with the rounding, 0.0063 degrees and 0.00006 studs. Its
-/// rotation may be `read_error` radians further off, what a key there would
-/// be read off it.
+/// What a played pose is off by, when it's further than the thinning's
+/// tolerance from what it stands for: with the rounding, 0.0063 degrees and
+/// 0.00006 studs. Its rotation may be `read_error` radians further off, what
+/// a key there would be read off it.
+fn miss(played: (&Vec3, &Quat), expected: (&Vec3, &Quat), read_error: f64) -> Option<String> {
+    let distance = math::length(&math::sub(played.0, expected.0));
+    let angle = math::angle_between(played.1, expected.1);
+    if distance.is_nan() || distance > TRANSLATION_TOLERANCE + ROUNDING {
+        return Some(format!("{distance} studs off"));
+    }
+    if angle.is_nan() || angle > ROTATION_TOLERANCE + ROUNDING + read_error {
+        return Some(format!(
+            "{angle} radians off, with {read_error} for the read"
+        ));
+    }
+    None
+}
+
 fn assert_near(
     bone: &str,
     time: f64,
@@ -270,16 +284,9 @@ fn assert_near(
     expected: (&Vec3, &Quat),
     read_error: f64,
 ) {
-    let distance = math::length(&math::sub(played.0, expected.0));
-    let angle = math::angle_between(played.1, expected.1);
-    assert!(
-        distance <= TRANSLATION_TOLERANCE + ROUNDING,
-        "{bone} at {time}: {distance} studs off"
-    );
-    assert!(
-        angle <= ROTATION_TOLERANCE + ROUNDING + read_error,
-        "{bone} at {time}: {angle} radians off, with {read_error} for the read"
-    );
+    if let Some(miss) = miss(played, expected, read_error) {
+        panic!("{bone} at {time}: {miss}");
+    }
 }
 
 /// A converted sequence played as Roblox plays one, as measured in Studio. A
@@ -569,95 +576,95 @@ fn baked(last: i64, value: impl Fn(f64) -> f64) -> Curve {
     curve(&frames)
 }
 
-/// Writes and reads back the scene's clip, and checks that it plays within
-/// the tolerance of the scene at every frame and a quarter, half and three
-/// quarters of the way to the next, where a scene is taken to blend its two
-/// frames by nlerp. Returns the playback and keyframes.
-fn check_played(scene: &Scene) -> (Playback, Vec<(f32, Vec<DecodedPose>)>) {
+/// A bone's pose in a clip at any sample, whole or between two.
+type Motion<'a> = &'a dyn Fn(usize, f64) -> (Vec3, Quat);
+
+/// A scene's bones between each two of its frames, blended as one of
+/// Roblox's paths blends two keys at them.
+fn blended(scene: &Scene, blend: fit::Blend) -> impl Fn(usize, f64) -> (Vec3, Quat) + '_ {
     let sampler = Sampler::new(scene).unwrap();
-    let pose = |bone: usize, sample: usize| {
-        let pose = sampler.pose(bone, sample);
-        (pose.translation, math::quat_from_mat(&pose.rotation))
-    };
-    check_played_against(scene, |bone, sample| {
-        let from = pose(bone, sample.floor() as usize);
-        let alpha = sample.fract();
-        if alpha == 0.0 {
-            return from;
-        }
-        let to = pose(bone, sample.floor() as usize + 1);
-        (
-            math::lerp(&from.0, &to.0, alpha),
-            math::nlerp(&from.1, &math::same_side(&from.1, &to.1), alpha),
-        )
-    })
+    move |bone, sample| {
+        let turn = |sample: f64| fit::Turn::exact(&sampler.pose(bone, sample as usize));
+        let segment = fit::Segment::new(&turn(sample.floor()), &turn(sample.ceil()), blend);
+        let played = segment.at(sample.fract());
+        (played.translation, played.rotation)
+    }
 }
 
-/// `check_played` against `expected`, a bone's pose at any sample, whole or
-/// between two: what the scene was baked from.
+/// Writes and reads back the scene's clip, and checks that it plays within
+/// the tolerance of the scene at every frame and a quarter, half and three
+/// quarters of the way to the next. A scene holds only its frames, so between
+/// two it is taken to do either of the blends Roblox plays between keys at
+/// them. Returns the playback and keyframes.
+fn check_played(scene: &Scene) -> (Playback, Vec<(f32, Vec<DecodedPose>)>) {
+    let [nlerped, turned] =
+        [fit::Blend::Nlerp, fit::Blend::RotationVector].map(|blend| blended(scene, blend));
+    check_played_with(scene, &[&nlerped, &turned], Playback::read_error)
+}
+
+/// `check_played` against `expected`, what the scene was baked from.
 fn check_played_against(
     scene: &Scene,
     expected: impl Fn(usize, f64) -> (Vec3, Quat),
 ) -> (Playback, Vec<(f32, Vec<DecodedPose>)>) {
-    check_played_with(scene, expected, Playback::read_error)
+    check_played_with(scene, &[&expected], Playback::read_error)
 }
 
 /// `check_played` with nothing allowed for the read of a key: from every key
 /// of the scene's clip, some segment is within the tolerance.
 fn check_played_within_tolerance(scene: &Scene) -> (Playback, Vec<(f32, Vec<DecodedPose>)>) {
-    let sampler = Sampler::new(scene).unwrap();
-    let pose = |bone: usize, sample: usize| {
-        let pose = sampler.pose(bone, sample);
-        (pose.translation, math::quat_from_mat(&pose.rotation))
-    };
-    check_played_with(
-        scene,
-        |bone, sample| {
-            let from = pose(bone, sample.floor() as usize);
-            let to = pose(bone, sample.ceil() as usize);
-            let alpha = sample.fract();
-            (
-                math::lerp(&from.0, &to.0, alpha),
-                math::nlerp(&from.1, &math::same_side(&from.1, &to.1), alpha),
-            )
-        },
-        |_, _| 0.0,
-    )
+    let [nlerped, turned] =
+        [fit::Blend::Nlerp, fit::Blend::RotationVector].map(|blend| blended(scene, blend));
+    check_played_with(scene, &[&nlerped, &turned], |_, _| 0.0)
 }
 
-/// `check_played_against`, with `read_error` how far off its rotation a key
-/// may be read: a played rotation may be that much further off.
+/// Checks that the scene's clip plays near one of `motions` from each frame
+/// to the next, the same one all that way. `read_error` is how far off its
+/// rotation a key may be read: a played rotation may be that much further
+/// off.
 fn check_played_with(
     scene: &Scene,
-    expected: impl Fn(usize, f64) -> (Vec3, Quat),
+    motions: &[Motion],
     read_error: impl Fn(&Playback, &Quat) -> f64,
 ) -> (Playback, Vec<(f32, Vec<DecodedPose>)>) {
     let count = Sampler::new(scene).unwrap().count;
     let (playback, keyframes) = written(scene);
 
-    let samples = (0..count - 1)
-        .flat_map(|sample| [0.0, 0.25, 0.5, 0.75].map(|quarter| sample as f64 + quarter))
-        .chain([(count - 1) as f64]);
-    for sample in samples {
-        let time = sample / scene.fps;
-        for (index, bone) in scene.bones.iter().enumerate() {
-            if !bone.is_animated() {
-                continue;
-            }
-            let (translation, rotation) = playback.sample(&bone.name, time).unwrap();
-            let expected_pose = expected(index, sample);
-            // Between two samples, a share of what each one's key is read off.
-            let read_error = |whole: f64| read_error(&playback, &expected(index, whole).1);
-            let share = sample.fract();
-            let read_error =
-                read_error(sample.floor()) * (1.0 - share) + read_error(sample.ceil()) * share;
-            assert_near(
-                &bone.name,
-                time,
-                (&translation, &rotation),
-                (&expected_pose.0, &expected_pose.1),
-                read_error,
-            );
+    for (index, bone) in scene.bones.iter().enumerate() {
+        if !bone.is_animated() {
+            continue;
+        }
+        for first in 0..count {
+            let quarters: &[f64] = if first + 1 < count {
+                &[0.0, 0.25, 0.5, 0.75]
+            } else {
+                &[0.0]
+            };
+            let miss_of = |expected: Motion, sample: f64| {
+                let time = sample / scene.fps;
+                let (translation, rotation) = playback.sample(&bone.name, time).unwrap();
+                let expected_pose = expected(index, sample);
+                // Between two samples, a share of what each one's key is read off.
+                let read_error = |whole: f64| read_error(&playback, &expected(index, whole).1);
+                let share = sample.fract();
+                let read_error =
+                    read_error(sample.floor()) * (1.0 - share) + read_error(sample.ceil()) * share;
+                miss(
+                    (&translation, &rotation),
+                    (&expected_pose.0, &expected_pose.1),
+                    read_error,
+                )
+                .map(|miss| format!("{} at {time}: {miss}", bone.name))
+            };
+            let misses: Vec<String> = motions
+                .iter()
+                .filter_map(|&expected| {
+                    quarters
+                        .iter()
+                        .find_map(|quarter| miss_of(expected, first as f64 + quarter))
+                })
+                .collect();
+            assert!(misses.len() < motions.len(), "{}", misses.join(", and "));
         }
     }
     (playback, keyframes)
@@ -763,9 +770,15 @@ fn mat_from_quat(q: &Quat) -> Mat3 {
     ]
 }
 
-/// A one-bone scene at `fps` that bakes what `pose` gives at each sample:
-/// frame 0 is rest and frame 1 is sample 0.
-fn baked_scene(fps: f64, count: usize, pose: impl Fn(f64) -> (Vec3, Quat)) -> Scene {
+/// A bone that bakes what `pose` gives at each sample of `count`, at frames
+/// of `fps`: frame 0 is rest and frame 1 is sample 0.
+fn baked_bone(
+    name: &str,
+    parent: Option<usize>,
+    fps: f64,
+    count: usize,
+    pose: impl Fn(f64) -> (Vec3, Quat),
+) -> Bone {
     let poses: Vec<(Vec3, Vec3)> = (0..count)
         .map(|sample| {
             let (translation, rotation) = pose(sample as f64);
@@ -784,12 +797,17 @@ fn baked_scene(fps: f64, count: usize, pose: impl Fn(f64) -> (Vec3, Quat)) -> Sc
         Axis::Curve(curve_at(fps, &frames))
     };
 
-    let mut bone = bone("Bone", None, Vec::new(), None);
+    let mut bone = bone(name, parent, Vec::new(), None);
     bone.translation.axes = [0, 1, 2].map(|i| axis(&|pose| pose.0[i]));
     bone.rotation.axes = [0, 1, 2].map(|i| axis(&|pose| pose.1[i]));
+    bone
+}
+
+/// A scene of one such bone.
+fn baked_scene(fps: f64, count: usize, pose: impl Fn(f64) -> (Vec3, Quat)) -> Scene {
     Scene {
         fps,
-        bones: vec![bone],
+        bones: vec![baked_bone("Bone", None, fps, count, pose)],
         is_looped: None,
         priority: None,
         held: Vec::new(),
@@ -924,18 +942,22 @@ fn converting_what_a_conversion_plays_gives_the_same_keys() {
     }
 }
 
-/// Four seconds of a bone swaying once about a tilted axis, `degrees` each
-/// way, and sliding `studs` each way: curves keyed by hand, baked at every
-/// frame.
-fn swaying_scene(degrees: f64, studs: f64) -> Scene {
-    baked_scene(60.0, 240, |sample| {
+/// A bone swaying once in four seconds about a tilted axis, `degrees` each
+/// way, and sliding `studs` each way: its pose at a sample.
+fn sway(degrees: f64, studs: f64) -> impl Fn(f64) -> (Vec3, Quat) {
+    move |sample| {
         let sway = (sample / 240.0 * std::f64::consts::TAU).sin();
         let turn = degrees.to_radians() * sway;
         (
             [studs * sway, 0.0, studs / 2.0 * sway],
             math::from_rotation_vector(&[0.6, 0.64, 0.48].map(|axis| axis * turn)),
         )
-    })
+    }
+}
+
+/// Four seconds of that sway: curves keyed by hand, baked at every frame.
+fn swaying_scene(degrees: f64, studs: f64) -> Scene {
+    baked_scene(60.0, 240, sway(degrees, studs))
 }
 
 /// Four seconds of a bone easing out of its rest, `degrees` about X at its
@@ -1056,6 +1078,103 @@ fn a_segment_that_misses_between_frames_is_not_taken() {
     );
 }
 
+/// Four seconds of an Arm swaying slowly and a Fist that `fist` poses, each
+/// keyed by hand and baked at every frame.
+fn arm_and_fist_scene(fist: impl Fn(f64) -> (Vec3, Quat)) -> Scene {
+    Scene {
+        fps: 60.0,
+        bones: vec![
+            bone("Root", None, vec![1, 2], None),
+            baked_bone("Arm", Some(0), 60.0, 240, sway(2.0, 0.02)),
+            baked_bone("Fist", Some(0), 60.0, 240, fist),
+        ],
+        is_looped: None,
+        priority: None,
+        held: Vec::new(),
+    }
+}
+
+/// A bone at rest that swings `degrees` about X and half that about Y over
+/// eight frames, eased in and out, and holds there: its pose at a sample.
+/// Halfway it turns a fifth of `degrees` in a frame, about an axis that
+/// tilts as it goes.
+fn swing(degrees: f64) -> impl Fn(f64) -> (Vec3, Quat) {
+    move |sample| {
+        let along = ((sample - 100.0) / 8.0).clamp(0.0, 1.0);
+        let turn = degrees * along * along * (3.0 - 2.0 * along);
+        let turned = math::euler([0, 1, 2], &[turn, turn / 2.0, 0.0]);
+        ([0.0; 3], math::quat_from_mat(&turned))
+    }
+}
+
+/// A bone at rest that is `degrees` about X from one frame to the next, and
+/// holds there.
+fn snap(degrees: f64) -> impl Fn(f64) -> (Vec3, Quat) {
+    move |sample| {
+        let turn = if sample > 100.0 {
+            degrees.to_radians()
+        } else {
+            0.0
+        };
+        ([0.0; 3], math::from_rotation_vector(&[turn, 0.0, 0.0]))
+    }
+}
+
+/// Each joint's keys but its last, whose easing shapes nothing, as the frame
+/// and the easing.
+fn shaping_keys(playback: &Playback, name: &str) -> Vec<(i64, Easing)> {
+    let keys = frame_keys(playback, name, 60.0);
+    keys[..keys.len() - 1].to_vec()
+}
+
+#[test]
+fn a_fast_move_keyed_by_hand_leaves_the_rest_of_the_clip_thinned() {
+    // The Fist turns 12 degrees a frame or more, where the two blends Roblox
+    // plays between keys at two frames are further apart than the tolerance.
+    let (alone, _) = check_played(&swaying_scene(2.0, 0.02));
+    let arm_alone = shaping_keys(&alone, "Bone");
+    assert!(arm_alone.iter().any(|key| !key.1.is_linear()));
+
+    let swings = [60.0, 90.0, 120.0].map(|degrees| arm_and_fist_scene(swing(degrees)));
+    let snaps = [30.0, 90.0].map(|degrees| arm_and_fist_scene(snap(degrees)));
+    for (index, scene) in swings.iter().chain(&snaps).enumerate() {
+        let (playback, keyframes) = check_played(scene);
+        assert!(!playback.is_nlerp, "scene {index}");
+        assert_eq!(shaping_keys(&playback, "Arm"), arm_alone, "scene {index}");
+        assert!(
+            keyframes.len() <= arm_alone.len() + 12,
+            "{} keyframes for scene {index}",
+            keyframes.len()
+        );
+    }
+}
+
+#[test]
+fn a_fast_swing_between_holds_is_keyed_only_where_it_moves() {
+    for degrees in [60.0, 90.0, 120.0] {
+        let (playback, keyframes) = check_played(&baked_scene(60.0, 240, swing(degrees)));
+        assert!(!playback.is_nlerp);
+        assert!(keyframes.len() <= 12, "{} keyframes", keyframes.len());
+    }
+}
+
+#[test]
+fn a_fast_turn_that_speeds_up_is_thinned() {
+    // 15 degrees a frame and a little more each frame: straight enough for
+    // a Linear segment over a few frames, which plays the rotation vector's
+    // blend between them and not the nlerp of two frames.
+    let scene = baked_scene(60.0, 96, |sample| {
+        let degrees: f64 = 15.0 * sample + 0.001 * sample * sample;
+        (
+            [0.0; 3],
+            math::from_rotation_vector(&[0.6, 0.0, 0.8].map(|axis| axis * degrees.to_radians())),
+        )
+    });
+    let (playback, keyframes) = check_played(&scene);
+    assert!(!playback.is_nlerp);
+    assert!(keyframes.len() <= 48, "{} keyframes", keyframes.len());
+}
+
 /// An Arm baked from Linear keys and a Dial that rests, then eases out over
 /// one-frame Linear keys that a Cubic Out from its rest plays within the
 /// tolerance, but not within float noise.
@@ -1146,6 +1265,36 @@ fn an_nlerp_sequence_comes_back_on_the_fast_path() {
     let (playback, keyframes) = check_played_against(&scene, |_, sample| nlerped(sample));
     assert!(playback.is_nlerp);
     assert_eq!(keyframes.len(), 7);
+}
+
+#[test]
+fn a_bake_the_normal_path_hardly_thins_is_keyed_for_the_fast_path() {
+    // A bone turning up to 30 degrees a frame, with a key at every frame.
+    // Over three of its frames it turns straight, so the normal path drops
+    // two keys of 240, and would then blend each two frames by rotation
+    // vector, 0.1 degrees from the nlerp the bake plays.
+    let turned = |sample: f64| {
+        let turn = math::mul(
+            &math::axis_rotation(0, 20.0 * sample + 40.0 * (sample / 3.0).sin()),
+            &math::axis_rotation(2, 30.0 * (sample / 5.0).sin()),
+        );
+        fit::Turn {
+            translation: [0.0; 3],
+            rotation: math::quat_from_mat(&turn),
+        }
+    };
+    let straight = fit::Segment::new(&turned(100.0), &turned(103.0), fit::Blend::RotationVector);
+    let scene = baked_scene(60.0, 240, |sample| {
+        let turn = match sample as usize {
+            101 => straight.at(1.0 / 3.0),
+            102 => straight.at(2.0 / 3.0),
+            _ => turned(sample),
+        };
+        (turn.translation, turn.rotation)
+    });
+    let (playback, keyframes) = check_played_against(&scene, blended(&scene, fit::Blend::Nlerp));
+    assert!(playback.is_nlerp);
+    assert_eq!(keyframes.len(), 240);
 }
 
 #[test]

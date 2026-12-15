@@ -404,15 +404,13 @@ impl Samples {
     }
 
     /// The exact pose a quarter, half and three quarters of the way from a
-    /// sample to the next by nlerp, as the fast path plays two keys a sample
-    /// apart, and within float noise of the normal path.
-    fn between(&self, sample: usize) -> [Turn; 3] {
-        let (from, to) = (&self.exact[sample], &self.exact[sample + 1]);
-        let to_rotation = math::same_side(&from.rotation, &to.rotation);
-        BETWEEN.map(|alpha| Turn {
-            translation: math::lerp(&from.translation, &to.translation, alpha),
-            rotation: math::nlerp(&from.rotation, &to_rotation, alpha),
-        })
+    /// sample to the next, as one of Roblox's paths plays two keys a sample
+    /// apart. The two paths are within float noise of each other where the
+    /// joint turns slowly, and further apart than the tolerance where it
+    /// turns 17 degrees in the sample, or less about an axis that tilts.
+    fn between(&self, sample: usize, blend: Blend) -> [Turn; 3] {
+        let segment = Segment::new(&self.exact[sample], &self.exact[sample + 1], blend);
+        BETWEEN.map(|alpha| segment.at(alpha))
     }
 
     /// `tolerance` for a pose the normal path plays at `time`, in samples.
@@ -553,13 +551,15 @@ enum Rotations {
 }
 
 impl Segment {
-    /// What Roblox plays between two keys that aren't a clip's samples, each
-    /// with its rotation as the path reads it.
-    #[cfg(test)]
+    /// What Roblox plays between two keys it reads as these poses.
     pub fn new(from: &Turn, to: &Turn, blend: Blend) -> Self {
         let rotations = match blend {
             Blend::RotationVector => {
-                let ways = |turn: &Turn| math::both_ways(&math::rotation_vector(&turn.rotation));
+                // The normal path reads a key as half a turn at most.
+                let ways = |turn: &Turn| {
+                    let short = math::same_side(&math::NO_TURN, &turn.rotation);
+                    math::both_ways(&math::rotation_vector(&short))
+                };
                 let (from, to) = math::nearer_ways(&ways(from), &ways(to));
                 Rotations::Vectors(from, to)
             }
@@ -607,6 +607,10 @@ fn is_near(samples: &Samples, span: &Try) -> bool {
 /// Whether `segment`, the one between the keys of `span`, plays near every
 /// sample between them. The middle one is tried first, as it's the one most
 /// likely off.
+///
+/// An FBX holds only its frames, so what the clip does between two is taken
+/// as either of the blends Roblox plays between keys at them, and the segment
+/// has to be near one of the two all the way between that pair.
 fn plays_near(samples: &Samples, segment: &Segment, span: &Try) -> bool {
     let Try {
         first,
@@ -627,14 +631,18 @@ fn plays_near(samples: &Samples, segment: &Segment, span: &Try) -> bool {
         segment.at(alpha).is_near(&samples.exact[middle], tolerance)
     };
     let is_near_between = |middle: usize| {
-        BETWEEN
-            .iter()
-            .zip(samples.between(middle))
-            .all(|(offset, target)| {
-                let alpha = easing.ease((middle - first) as f64 / span + offset / span);
-                let tolerance = tolerance_at(middle as f64 + offset);
-                segment.at(alpha).is_near(&target, tolerance)
-            })
+        let played = BETWEEN.map(|offset| {
+            let alpha = easing.ease((middle - first) as f64 / span + offset / span);
+            (segment.at(alpha), tolerance_at(middle as f64 + offset))
+        });
+        let is_near = |blend: Blend| {
+            let targets = samples.between(middle, blend);
+            played
+                .iter()
+                .zip(&targets)
+                .all(|((played, tolerance), target)| played.is_near(target, *tolerance))
+        };
+        is_near(Blend::Nlerp) || is_near(Blend::RotationVector)
     };
     let center = (first + last) / 2;
     (center == first || is_near_at(center))
@@ -1112,11 +1120,17 @@ fn each_joint<S: Send, T: Send>(
     })
 }
 
+/// A clip that moves is a bake when the normal path keys this many of every
+/// hundred of its poses, or more.
+const BAKED_PERCENT: usize = 99;
+
 /// Fits keys to `count` samples of each joint, on whichever of Roblox's two
 /// paths needs fewer poses, the normal path on a tie, as it keeps easings.
-/// The fast path is also taken when the clip isn't baked from keys on the
-/// normal path and its keys don't play like nlerp between samples: a sequence
-/// baked from the fast path keyed at every frame.
+///
+/// A bake is keyed for the fast path whatever the count. It has a key at
+/// every frame, and the two paths play alike at keys, so nothing in its
+/// frames shows which path it was baked from. Roblox plays a sequence keyed
+/// at every frame on the fast path, so that is the likelier.
 pub fn fit(joints: &[Samples], count: usize) -> Fitted {
     // Fitted once to learn what the clip was baked from: keys, if its joints
     // show more samples of keys than of curves. A clip from curves is then
@@ -1174,21 +1188,10 @@ pub fn fit(joints: &[Samples], count: usize) -> Fitted {
         .step_by(step)
         .map(|sample| (sample, Easings::of(Easing::Linear)))
         .collect();
-    let is_fast_needed = origin == Origin::Curves
-        && !joints.iter().all(is_still)
-        && !joints.iter().zip(&normal).all(|(samples, keys)| {
-            keys.windows(2).all(|pair| {
-                let segment = Try {
-                    first: pair[0].0,
-                    last: pair[1].0,
-                    easing: preferred(pair[0].1),
-                    blend: Blend::RotationVector,
-                    tolerance: READ_TOLERANCE,
-                };
-                is_near(samples, &segment)
-            })
-        });
-    if fast.len() * joints.len() < normal.iter().map(Vec::len).sum() || is_fast_needed {
+    let normal_poses: usize = normal.iter().map(Vec::len).sum();
+    let is_baked =
+        !joints.iter().all(is_still) && normal_poses * 100 >= count * joints.len() * BAKED_PERCENT;
+    if fast.len() * joints.len() < normal_poses || is_baked {
         return Fitted {
             joints: vec![fast; joints.len()],
             is_fast_path: true,
@@ -1472,12 +1475,12 @@ mod tests {
                 .all(|middle| is_near_at((middle - first) as f64, &samples.exact[middle]))
                 && (!tolerance.is_between_checked
                     || (first..last).all(|middle| {
-                        BETWEEN
-                            .iter()
-                            .zip(samples.between(middle))
-                            .all(|(offset, target)| {
-                                is_near_at((middle - first) as f64 + offset, &target)
+                        [Blend::Nlerp, Blend::RotationVector].iter().any(|&blend| {
+                            let targets = samples.between(middle, blend);
+                            BETWEEN.iter().zip(&targets).all(|(offset, target)| {
+                                is_near_at((middle - first) as f64 + offset, target)
                             })
+                        })
                     }))
         };
         let mut shapes = SHAPES.into_iter().filter(|&easing| fits(easing));

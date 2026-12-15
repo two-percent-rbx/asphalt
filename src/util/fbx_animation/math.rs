@@ -9,6 +9,8 @@ pub type Mat3 = [[f64; 3]; 3];
 pub type Quat = [f64; 4];
 
 pub const IDENTITY: Mat3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+/// The quaternion of no rotation.
+pub const NO_TURN: Quat = [1.0, 0.0, 0.0, 0.0];
 
 pub fn mul(a: &Mat3, b: &Mat3) -> Mat3 {
     let mut out = [[0.0; 3]; 3];
@@ -185,7 +187,6 @@ pub fn nearer_ways(from: &[Vec3; 2], to: &[Vec3; 2]) -> (Vec3, Vec3) {
 
 /// The rotation as its axis times its angle. The angle is `2 atan2(|xyz|, w)`,
 /// so a quaternion with `w` below 0 gives an angle past 180 degrees.
-#[cfg(test)]
 pub fn rotation_vector(q: &Quat) -> Vec3 {
     let [w, x, y, z] = *q;
     let sin = (x * x + y * y + z * z).sqrt();
@@ -199,7 +200,7 @@ pub fn rotation_vector(q: &Quat) -> Vec3 {
 pub fn from_rotation_vector(v: &Vec3) -> Quat {
     let angle = length(v);
     if angle < 1e-12 {
-        return [1.0, 0.0, 0.0, 0.0];
+        return NO_TURN;
     }
     let (sin, cos) = (angle / 2.0).sin_cos();
     let scale = sin / angle;
