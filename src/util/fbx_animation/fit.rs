@@ -970,9 +970,11 @@ struct Evidence {
 /// past it within float noise, and the segment after doesn't; a joint that
 /// hardly moves fits past its key too, but less near. Of ends alike in
 /// reach, the one where `shared` has the most other joints keyed is taken
-/// first. A joint that hardly moves up to the end taken stops instead at the
-/// first sample where other joints have keys, if it can, so it keys where
-/// the rest do.
+/// first. A joint that is still up to the end taken, within float noise,
+/// stops instead at the first sample where other joints have keys, if it
+/// can, so it keys where the rest do. One that moves at all keeps its end:
+/// a clip thinned to keys that only play near it has each joint's keys at
+/// its own samples, and what they play is fitted to the same keys.
 ///
 /// Failing that, the clip's `origin` decides. In a clip from curves, an end
 /// within float noise is also passed over for one within the tolerance that
@@ -994,7 +996,7 @@ fn fit_joint(
     while first + 1 < count {
         let best = search.best_exact(first, shared);
         let exact = best.map(|end| {
-            if is_moving(samples, first, end.0) {
+            if !samples.exact[first].is_near(&samples.exact[end.0], NOISE) {
                 return end;
             }
             let still_until = samples.still_until(first, NOISE);
@@ -1735,6 +1737,25 @@ mod tests {
             let at: Vec<usize> = keys.iter().map(|key| key.0).collect();
             assert_eq!(at, [0, 99]);
             assert_eq!((evidence.keys, evidence.curves), (0, 0));
+        }
+    }
+
+    #[test]
+    fn only_a_still_joint_stops_where_other_joints_have_keys() {
+        let shared: BTreeMap<usize, usize> = [(7, 1), (13, 2)].into_iter().collect();
+        let still = joint(20, |_| ([1.0, 2.0, 3.0], [10.0, 20.0, 30.0]));
+        // A twentieth of a degree over the clip, straight: 170 times float
+        // noise.
+        let turning = joint(20, |sample| {
+            ([0.0; 3], [30.0 + 0.0025 * sample as f64, 0.0, 0.0])
+        });
+        for origin in [Origin::Unknown, Origin::Keys, Origin::Curves] {
+            let keys_at = |samples: &Samples| -> Vec<usize> {
+                let (keys, _) = fit_joint(&mut Search::new(samples), &shared, origin);
+                keys.iter().map(|key| key.0).collect()
+            };
+            assert_eq!(keys_at(&still), [0, 7, 13, 19]);
+            assert_eq!(keys_at(&turning), [0, 19]);
         }
     }
 

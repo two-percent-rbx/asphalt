@@ -1078,14 +1078,17 @@ fn a_segment_that_misses_between_frames_is_not_taken() {
     );
 }
 
-/// Four seconds of an Arm swaying slowly and a Fist that `fist` poses, each
+/// Four seconds of an Arm that `arm` poses and a Fist that `fist` poses, each
 /// keyed by hand and baked at every frame.
-fn arm_and_fist_scene(fist: impl Fn(f64) -> (Vec3, Quat)) -> Scene {
+fn arm_and_fist_scene(
+    arm: impl Fn(f64) -> (Vec3, Quat),
+    fist: impl Fn(f64) -> (Vec3, Quat),
+) -> Scene {
     Scene {
         fps: 60.0,
         bones: vec![
             bone("Root", None, vec![1, 2], None),
-            baked_bone("Arm", Some(0), 60.0, 240, sway(2.0, 0.02)),
+            baked_bone("Arm", Some(0), 60.0, 240, arm),
             baked_bone("Fist", Some(0), 60.0, 240, fist),
         ],
         is_looped: None,
@@ -1135,8 +1138,9 @@ fn a_fast_move_keyed_by_hand_leaves_the_rest_of_the_clip_thinned() {
     let arm_alone = shaping_keys(&alone, "Bone");
     assert!(arm_alone.iter().any(|key| !key.1.is_linear()));
 
-    let swings = [60.0, 90.0, 120.0].map(|degrees| arm_and_fist_scene(swing(degrees)));
-    let snaps = [30.0, 90.0].map(|degrees| arm_and_fist_scene(snap(degrees)));
+    let arm = || sway(2.0, 0.02);
+    let swings = [60.0, 90.0, 120.0].map(|degrees| arm_and_fist_scene(arm(), swing(degrees)));
+    let snaps = [30.0, 90.0].map(|degrees| arm_and_fist_scene(arm(), snap(degrees)));
     for (index, scene) in swings.iter().chain(&snaps).enumerate() {
         let (playback, keyframes) = check_played(scene);
         assert!(!playback.is_nlerp, "scene {index}");
@@ -1173,6 +1177,88 @@ fn a_fast_turn_that_speeds_up_is_thinned() {
     let (playback, keyframes) = check_played(&scene);
     assert!(!playback.is_nlerp);
     assert!(keyframes.len() <= 48, "{} keyframes", keyframes.len());
+}
+
+/// A bone that waves `degrees` each way about a tilted axis, once in `period`
+/// frames times a whole turn's radians: its pose at a sample.
+fn wave(degrees: f64, period: f64) -> impl Fn(f64) -> (Vec3, Quat) {
+    move |sample| {
+        let turn = degrees.to_radians() * (sample / period).sin();
+        (
+            [0.0; 3],
+            math::from_rotation_vector(&[turn, turn / 2.0, 0.0]),
+        )
+    }
+}
+
+/// A scene of `scene`'s bones, each one that `playback` has keys of baked
+/// from what it plays at every frame of `count`.
+fn rebaked(scene: &Scene, playback: &Playback, count: usize) -> Scene {
+    let bones = scene
+        .bones
+        .iter()
+        .map(|original| {
+            let name = original.name.as_str();
+            let is_keyed = playback.keys.get(name).is_some_and(|keys| !keys.is_empty());
+            let mut rebaked = if is_keyed {
+                baked_bone(name, original.parent, scene.fps, count, |sample| {
+                    playback.sample(name, sample / scene.fps).unwrap()
+                })
+            } else {
+                bone(name, original.parent, Vec::new(), None)
+            };
+            rebaked.children = original.children.clone();
+            rebaked
+        })
+        .collect();
+    Scene {
+        fps: scene.fps,
+        bones,
+        is_looped: scene.is_looped,
+        priority: scene.priority,
+        held: scene.held.clone(),
+    }
+}
+
+#[test]
+fn converting_what_a_clip_keyed_by_hand_plays_gives_the_same_keys() {
+    // An Arm that sways, a little or a lot, beside a Fist that swings fast,
+    // snaps, or waves and so is keyed at most frames; and Prime, a real bake
+    // of curves keyed by hand. Each is thinned to keys that only play near
+    // it, which its own export is then baked from.
+    let prime = scene::read(&reader::read(&fixture("prime.fbx")).unwrap()).unwrap();
+    let scenes = [
+        arm_and_fist_scene(sway(2.0, 0.02), swing(90.0)),
+        arm_and_fist_scene(sway(0.5, 0.0), swing(90.0)),
+        arm_and_fist_scene(sway(0.5, 0.0), snap(90.0)),
+        arm_and_fist_scene(sway(0.05, 0.0), wave(90.0, 20.0)),
+        arm_and_fist_scene(sway(0.2, 0.0), wave(10.0, 9.0)),
+        arm_and_fist_scene(sway(0.5, 0.0), wave(60.0, 3.0)),
+        arm_and_fist_scene(sway(2.0, 0.02), wave(40.0, 60.0)),
+        prime,
+    ];
+    for (index, scene) in scenes.iter().enumerate() {
+        let count = Sampler::new(scene).unwrap().count;
+        let (playback, keyframes) = written(scene);
+        assert!(!playback.is_nlerp, "scene {index}");
+        let (again, again_keyframes) = written(&rebaked(scene, &playback, count));
+
+        let times = |keyframes: &[(f32, Vec<DecodedPose>)]| -> Vec<f32> {
+            keyframes.iter().map(|(time, _)| *time).collect()
+        };
+        assert_eq!(times(&keyframes), times(&again_keyframes), "scene {index}");
+        for (name, keys) in &playback.keys {
+            let again = &again.keys[name];
+            let at = |keys: &[(usize, Vec3, Quat, Easing)]| -> Vec<(usize, Easing)> {
+                keys.iter().map(|key| (key.0, key.3)).collect()
+            };
+            assert_eq!(at(keys), at(again), "{name} in scene {index}");
+            for (key, again) in keys.iter().zip(again) {
+                assert!(math::length(&math::sub(&key.1, &again.1)) < 1e-5);
+                assert!(math::angle_between(&key.2, &again.2) < 1e-5);
+            }
+        }
+    }
 }
 
 /// An Arm baked from Linear keys and a Dial that rests, then eases out over
