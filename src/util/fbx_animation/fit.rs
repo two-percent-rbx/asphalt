@@ -117,24 +117,20 @@ fn nudged(matrix: &Mat3, nudge: &[i8; 3]) -> Option<Mat3> {
     Some(nudged)
 }
 
-/// The float32 matrix a key's rotation is written as, for Roblox's normal
-/// path to read it as near the rotation as it can. That path reads the angle
-/// from the trace, which float32 keeps coarsely near no turn and near half a
-/// turn: the angles it can read are 0, 0.028 and 0.04 degrees, then 0.004
-/// apart at 0.1 degrees and 0.0004 apart at 1 degree. The rotation's own
-/// entries in float32 can read as the angle a step along from the nearest,
-/// so their diagonal is stepped to the trace that reads nearest. A key that
-/// Roblox read from one sequence is then read the same from the next.
-pub fn written(rotation: &Mat3) -> Mat3 {
+/// How far Roblox's normal path reads `matrix` from `rotation`, in radians.
+fn read_error(matrix: &Mat3, rotation: &Quat) -> f64 {
+    let read = math::from_rotation_vector(&math::axis_angle(matrix));
+    math::angle_between(&read, rotation)
+}
+
+/// `rotation` in float32 with its diagonal stepped to the trace that Roblox's
+/// normal path reads nearest it, and how far that is read from it.
+fn with_diagonal_stepped(rotation: &Mat3) -> (f64, Mat3) {
     let rounded = rotation.map(|row| row.map(|value| f64::from(value as f32)));
     let exact = math::quat_from_mat(rotation);
-    let read_error = |matrix: &Mat3| {
-        let read = math::from_rotation_vector(&math::axis_angle(matrix));
-        math::angle_between(&read, &exact)
-    };
-    let mut best = (read_error(&rounded), rounded);
+    let mut best = (read_error(&rounded, &exact), rounded);
     if best.0 <= FINE_READ {
-        return rounded;
+        return best;
     }
     // The angle read depends on the trace alone, so one matrix of each trace
     // is tried.
@@ -148,12 +144,148 @@ pub fn written(rotation: &Mat3) -> Mat3 {
             continue;
         }
         cosines.push(cosine);
-        let error = read_error(&candidate);
+        let error = read_error(&candidate, &exact);
         if error < best.0 {
             best = (error, candidate);
         }
     }
-    best.1
+    best
+}
+
+/// The float32 values just under 1 are this far apart, and every multiple of
+/// it up to 1 is a float32.
+const GRID: f64 = 1.0 / 16_777_216.0;
+
+/// How far the three differences across a gridded matrix's diagonal may be,
+/// together, from those of the rotation Roblox's normal path reads from it.
+/// A quaternion taken from the matrix, as the fast path reads a key, then
+/// turns within float noise of the angle the normal path reads.
+const AXIS_WINDOW: f64 = 2.0 * NOISE.rotation;
+
+/// Each difference across the diagonal that the axis is read from, as the
+/// entry it's taken from: the one mirrored across the diagonal is taken away.
+const ACROSS: [(usize, usize); 3] = [(2, 1), (0, 2), (1, 0)];
+
+/// The three differences across the diagonal, each a whole number of `GRID`,
+/// that are most nearly along `axis`, of the ones within `AXIS_WINDOW` of
+/// `length` together.
+fn across_on_grid(axis: &Vec3, length: f64) -> Option<Vec3> {
+    let largest = axis.map(f64::abs).into_iter().fold(0.0, f64::max);
+    // The steps of the largest difference, one more each way than the window
+    // can hold.
+    let steps = |length: f64| length * largest / GRID;
+    let first = (steps(length - AXIS_WINDOW).floor() - 1.0).max(1.0);
+    let last = steps(length + AXIS_WINDOW).ceil() + 1.0;
+    let mut best: Option<(f64, Vec3)> = None;
+    for step in 0..=(last - first).max(-1.0) as i64 {
+        let scale = (first + step as f64) / largest;
+        let across = axis.map(|part| (part * scale).round() * GRID);
+        let across_length = math::length(&across);
+        if (across_length - length).abs() > AXIS_WINDOW {
+            continue;
+        }
+        let along: f64 = (0..3).map(|part| across[part] * axis[part]).sum();
+        let beside = [0, 1, 2].map(|part| across[part] - along * axis[part]);
+        let off = math::length(&beside) / across_length;
+        if best.is_none_or(|(least, _)| off < least) {
+            best = Some((off, across));
+        }
+    }
+    best.map(|(_, across)| across)
+}
+
+/// Matrices for a rotation about `axis`, short of half a turn, with every
+/// entry on a grid: one for each of the three cosines Roblox's normal path
+/// can read nearest the rotation's. Each is the rotation that path reads from
+/// it, to float32.
+///
+/// The angle is read from the trace. The diagonal's entries are multiples of
+/// twice `GRID`, which float32 adds without rounding, and the one nearest 0
+/// is moved to give the trace of the cosine.
+///
+/// The axis is read along the three differences across the diagonal. The
+/// entries off the diagonal are multiples of `GRID`, so each difference is a
+/// whole number of steps (`across_on_grid`), as long together as the angle
+/// read has them. Each pair of entries keeps its mean.
+fn on_grid(rotation: &Mat3, axis: &Vec3) -> Vec<Mat3> {
+    let coarse = 2.0 * GRID;
+    let diagonal = [0, 1, 2].map(|index| (rotation[index][index] / coarse).round() * coarse);
+    let moved = (0..3)
+        .min_by(|&a, &b| diagonal[a].abs().total_cmp(&diagonal[b].abs()))
+        .unwrap();
+    let others: f64 = (0..3)
+        .filter(|&index| index != moved)
+        .map(|index| diagonal[index])
+        .sum();
+    let cosine = 0.5 * (rotation[0][0] + rotation[1][1] + rotation[2][2] - 1.0);
+    let nearest = ((1.0 + cosine) / GRID).round();
+    [nearest - 1.0, nearest, nearest + 1.0]
+        .into_iter()
+        .filter(|&steps| steps >= 1.0)
+        .filter_map(|steps| {
+            let cosine = steps * GRID - 1.0;
+            let across = across_on_grid(axis, 2.0 * (1.0 - cosine * cosine).sqrt())?;
+            let mut gridded = *rotation;
+            for ((row, column), difference) in ACROSS.into_iter().zip(across) {
+                let mean = (rotation[row][column] + rotation[column][row]) / 2.0;
+                let entry = ((mean + difference / 2.0) / GRID).round() * GRID;
+                let mirrored = entry - difference;
+                // Both are kept from passing 1, the same steps apart.
+                let past =
+                    (entry.max(mirrored) - 1.0).max(0.0) + (entry.min(mirrored) + 1.0).min(0.0);
+                gridded[row][column] = entry - past;
+                gridded[column][row] = mirrored - past;
+            }
+            for index in 0..3 {
+                gridded[index][index] = diagonal[index];
+            }
+            gridded[moved][moved] = 2.0 * cosine + 1.0 - others;
+            (gridded[moved][moved].abs() <= 1.0).then_some(gridded)
+        })
+        .collect()
+}
+
+/// The float32 matrix a key's rotation is written as, for Roblox's normal
+/// path to read it as near the rotation as it can. That path reads the angle
+/// from the trace, which float32 keeps coarsely near no turn and near half a
+/// turn: the angles it can read are 0, 0.028 and 0.04 degrees, then 0.004
+/// apart at 0.1 degrees and 0.0004 apart at 1 degree. The rotation's own
+/// entries in float32 can read as the angle a step along from the nearest,
+/// so their diagonal is stepped to the trace that reads nearest. A key that
+/// Roblox read from one sequence is then read the same from the next.
+///
+/// Short of half a turn the axis is read coarsely too, from differences
+/// across the diagonal that shrink with the angle's sine, and differently
+/// for another rotation float noise away: a key would be read somewhere else
+/// each time it was written again, and a hold's two keys apart. A rotation
+/// past a quarter turn that isn't read within float noise is written as the
+/// nearest of the ones Roblox reads the same when written again: a few on a
+/// grid (`on_grid`), and the half turn about its axis.
+///
+/// A sequence for the fast path (`Blend::Nlerp`) keeps the entries off the
+/// diagonal as they are. That path reads the matrix's quaternion, which
+/// float32 keeps finely, and would read the angle off a grid as coarsely as
+/// the normal path does.
+pub fn written(rotation: &Mat3, blend: Blend) -> Mat3 {
+    let (error, stepped) = with_diagonal_stepped(rotation);
+    let is_past_a_quarter_turn = rotation[0][0] + rotation[1][1] + rotation[2][2] < 1.0;
+    if blend == Blend::Nlerp || error <= NOISE.rotation || !is_past_a_quarter_turn {
+        return stepped;
+    }
+    let exact = math::quat_from_mat(rotation);
+    let [_, x, y, z] = math::same_side(&math::NO_TURN, &exact);
+    let length = math::length(&[x, y, z]);
+    let axis = [x, y, z].map(|part| part / length);
+    let half_turn = [0, 1, 2].map(|row| {
+        [0, 1, 2]
+            .map(|column| 2.0 * axis[row] * axis[column] - if row == column { 1.0 } else { 0.0 })
+    });
+    on_grid(rotation, &axis)
+        .into_iter()
+        .chain([with_diagonal_stepped(&half_turn).1])
+        .map(|candidate| (read_error(&candidate, &exact), candidate))
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map_or(stepped, |(_, candidate)| candidate)
 }
 
 /// A Pose's `EasingStyle` and `EasingDirection`. Linear's direction shapes
@@ -319,8 +451,11 @@ pub struct Samples {
     /// Each played rotation as a rotation vector, both ways round its axis: a
     /// segment blends between the ways Roblox takes its two keys.
     vectors: Vec<[Vec3; 2]>,
-    /// Each rotation as the fast path reads it back from the same CFrame.
+    /// Each rotation as the fast path reads it back from the CFrame written
+    /// for that path.
     nlerped: Vec<Quat>,
+    /// Whether every rotation is written the same for both paths.
+    is_written_alike: bool,
     /// How far each played rotation is from the exact one, in radians.
     read_errors: Vec<f64>,
     /// How far each played pose is from the exact sample before it.
@@ -355,16 +490,19 @@ impl Samples {
     pub fn new(poses: impl Iterator<Item = Pose>) -> Self {
         let (mut exact, mut played) = (Vec::new(), Vec::new());
         let (mut vectors, mut nlerped) = (Vec::new(), Vec::new());
+        let mut is_written_alike = true;
         for pose in poses {
-            let written = written(&pose.rotation);
-            let vector = math::axis_angle(&written);
+            let normal = written(&pose.rotation, Blend::RotationVector);
+            let fast = written(&pose.rotation, Blend::Nlerp);
+            let vector = math::axis_angle(&normal);
             exact.push(Turn::exact(&pose));
             played.push(Turn {
                 translation: pose.translation.map(|value| f64::from(value as f32)),
                 rotation: math::from_rotation_vector(&vector),
             });
             vectors.push(math::both_ways(&vector));
-            nlerped.push(math::quat_from_mat(&written));
+            nlerped.push(math::quat_from_mat(&fast));
+            is_written_alike &= normal == fast;
         }
         let read_errors = played
             .iter()
@@ -390,6 +528,7 @@ impl Samples {
             played,
             vectors,
             nlerped,
+            is_written_alike,
             read_errors,
             behind,
             spreads,
@@ -1242,7 +1381,8 @@ fn may_be_evenly_spaced(at: &[usize]) -> bool {
 /// Roblox's fast path, and the fitted joints don't play within the tolerance
 /// there, the last key of the first joint is made Cubic, which shapes nothing
 /// and keeps the sequence off that path. Keys fitted on the normal path play
-/// there only if they are evenly spaced, as the fast path moves the others.
+/// there only if they are evenly spaced, as the fast path moves the others,
+/// and only if none is written for the normal path alone (`written`).
 pub fn pick_easings(
     fitted: &Fitted,
     held: &[Vec<Key>],
@@ -1344,16 +1484,17 @@ pub fn pick_easings(
         let is_even = at.windows(2).all(|pair| pair[1] - pair[0] == at[1] - at[0]);
         let holds_by_nlerp = is_even
             && samples.iter().all(|samples| {
-                at.windows(2).all(|pair| {
-                    let segment = Try {
-                        first: pair[0],
-                        last: pair[1],
-                        easing: Easing::Linear,
-                        blend: Blend::Nlerp,
-                        tolerance: TOLERANCE,
-                    };
-                    is_near(samples, &segment)
-                })
+                samples.is_written_alike
+                    && at.windows(2).all(|pair| {
+                        let segment = Try {
+                            first: pair[0],
+                            last: pair[1],
+                            easing: Easing::Linear,
+                            blend: Blend::Nlerp,
+                            tolerance: TOLERANCE,
+                        };
+                        is_near(samples, &segment)
+                    })
             });
         if !holds_by_nlerp {
             picked[0].last_mut().unwrap().1 = Easing::CubicInOut;
@@ -1674,24 +1815,119 @@ mod tests {
         })
     }
 
+    /// A rotation `turn` radians off the one `vector` is of, about an axis
+    /// that `seed` picks.
+    fn nudged(vector: &Vec3, turn: f64, seed: usize) -> Mat3 {
+        let axis = [1, 2, 3].map(|part| jitter(seed * 4 + part));
+        let length = math::length(&axis);
+        math::mul(
+            &matrix(&axis.map(|part| part / length * turn)),
+            &matrix(vector),
+        )
+    }
+
     #[test]
     fn a_key_roblox_read_is_read_the_same_when_written_again() {
         // Where the angle is read coarsely, and at half a turn, where the
-        // axis is read from the diagonal.
-        for (low, high) in [(0.01, 0.2), (0.2, 5.0), (180.0, 180.0)] {
+        // axis is read from the diagonal. Then up to half a turn, where the
+        // axis is read coarsely and the key is read within float noise.
+        let bands = [
+            (0.01, 0.2, 0.000001),
+            (0.2, 5.0, 0.000001),
+            (180.0, 180.0, 0.000001),
+            (170.0, 179.5, NOISE.rotation),
+            (179.5, 179.99, NOISE.rotation),
+            (179.99, 180.0, NOISE.rotation),
+        ];
+        for (low, high, near) in bands {
             for rotation in turns(low, high) {
-                let read = math::axis_angle(&written(&rotation));
-                let again = math::axis_angle(&written(&matrix(&read)));
+                let read = math::axis_angle(&written(&rotation, Blend::RotationVector));
+                let again = math::axis_angle(&written(&matrix(&read), Blend::RotationVector));
                 let apart = math::angle_between(
                     &math::from_rotation_vector(&read),
                     &math::from_rotation_vector(&again),
                 );
                 assert!(
-                    apart < 0.000001,
+                    apart <= near,
                     "{read:?} is read as {again:?}, {apart} radians off"
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_key_near_half_a_turn_is_read_as_near_as_roblox_reads_its_angle() {
+        for rotation in turns(179.0, 180.0).chain(turns(179.9, 180.0)) {
+            let cosine = 0.5 * (rotation[0][0] + rotation[1][1] + rotation[2][2] - 1.0);
+            let angle = cosine.acos();
+            // The angles Roblox reads either side of it: their cosines are
+            // whole steps of `GRID` from -1.
+            let steps = (1.0 + cosine) / GRID;
+            let nearest = [steps.floor(), steps.ceil()]
+                .map(|steps| ((steps * GRID - 1.0).acos() - angle).abs())
+                .into_iter()
+                .fold(f64::MAX, f64::min);
+            let written = written(&rotation, Blend::RotationVector);
+            let error = read_error(&written, &math::quat_from_mat(&rotation));
+            // The axis is read within 0.003 degrees, as near as the grid
+            // has one.
+            assert!(
+                error <= nearest + 0.00005,
+                "{error} radians off, where the angle is read {nearest} off"
+            );
+        }
+    }
+
+    #[test]
+    fn a_joint_held_near_half_a_turn_comes_back_keyed_at_its_ends() {
+        const COUNT: usize = 30;
+        for (index, rotation) in turns(179.0, 180.0).step_by(5).enumerate() {
+            // What Roblox reads of a key there, baked at every sample with
+            // float noise, as the export of a sequence that holds it is.
+            let read = math::axis_angle(&written(&rotation, Blend::RotationVector));
+            let samples = Samples::new((0..COUNT).map(|sample| Pose {
+                translation: [0.0; 3],
+                rotation: nudged(
+                    &read,
+                    0.0000002 * jitter(index * 31 + sample),
+                    index * 57 + sample,
+                ),
+            }));
+            let moved = math::angle_between(
+                &samples.played[0].rotation,
+                &math::from_rotation_vector(&read),
+            );
+            assert!(moved <= NOISE.rotation + 0.0000002, "{moved} radians");
+            for origin in [Origin::Unknown, Origin::Keys, Origin::Curves] {
+                let (keys, _) = fit_joint(&mut Search::new(&samples), &BTreeMap::new(), origin);
+                let at: Vec<usize> = keys.iter().map(|key| key.0).collect();
+                assert_eq!(at, [0, COUNT - 1], "rotation {index}");
+            }
+        }
+    }
+
+    #[test]
+    fn keys_written_for_the_normal_path_alone_are_kept_off_the_fast_path() {
+        // Two samples a hundredth of a degree apart, which Linear keys play
+        // on either path.
+        let turned = |degrees: f64| {
+            Samples::new([0.0, 0.01].into_iter().map(|more| Pose {
+                translation: [0.0; 3],
+                rotation: matrix(&[0.6, 0.0, 0.8].map(|axis| axis * (degrees + more).to_radians())),
+            }))
+        };
+        let last_easing = |samples: Samples| {
+            let linear = Easings::of(Easing::Linear);
+            let fitted = Fitted {
+                joints: vec![vec![(0, linear), (1, linear)]],
+                is_fast_path: false,
+            };
+            pick_easings(&fitted, &[], &[samples])[0][1].1
+        };
+        assert!(turned(120.0).is_written_alike);
+        assert_eq!(last_easing(turned(120.0)), Easing::Linear);
+        assert!(!turned(179.95).is_written_alike);
+        assert_eq!(last_easing(turned(179.95)), Easing::CubicInOut);
     }
 
     #[test]
@@ -1711,7 +1947,17 @@ mod tests {
         };
         for (low, high) in [(0.0, 5.0), (5.0, 175.0), (175.0, 180.0)] {
             for rotation in turns(low, high) {
-                let written = written(&rotation);
+                // Short of 175 degrees a key is written alike for both
+                // paths. Past it, one for the normal path may be on a grid.
+                let normal = super::written(&rotation, Blend::RotationVector);
+                let written = written(&rotation, Blend::Nlerp);
+                if high <= 175.0 {
+                    assert_eq!(normal, written);
+                }
+                for entry in normal.iter().flatten() {
+                    assert_eq!(f64::from(*entry as f32), *entry);
+                    assert!(entry.abs() <= 1.0);
+                }
                 let rounded = rotation.map(|row| row.map(|value| f64::from(value as f32)));
                 assert!(read_error(&written, &rotation) <= read_error(&rounded, &rotation));
                 for row in 0..3 {
@@ -1732,7 +1978,9 @@ mod tests {
                 }
             }
         }
-        assert_eq!(written(&math::IDENTITY), math::IDENTITY);
+        for blend in [Blend::RotationVector, Blend::Nlerp] {
+            assert_eq!(written(&math::IDENTITY, blend), math::IDENTITY);
+        }
     }
 
     #[test]

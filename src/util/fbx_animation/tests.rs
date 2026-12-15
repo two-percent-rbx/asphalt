@@ -254,7 +254,7 @@ fn turn(numbers: &[f64; 12]) -> (Vec3, Quat) {
 /// How far Roblox's normal path reads a key written for `rotation` from it,
 /// in radians: its angle is read coarsely near no turn and near half a turn.
 fn read_error(rotation: &Quat) -> f64 {
-    let written = fit::written(&mat_from_quat(rotation));
+    let written = fit::written(&mat_from_quat(rotation), fit::Blend::RotationVector);
     let read = math::from_rotation_vector(&math::axis_angle(&written));
     math::angle_between(&read, rotation)
 }
@@ -1381,6 +1381,39 @@ fn a_bake_the_normal_path_hardly_thins_is_keyed_for_the_fast_path() {
     let (playback, keyframes) = check_played_against(&scene, blended(&scene, fit::Blend::Nlerp));
     assert!(playback.is_nlerp);
     assert_eq!(keyframes.len(), 240);
+}
+
+#[test]
+fn a_bake_near_half_a_turn_is_keyed_as_the_fast_path_reads_it() {
+    // A bone just short of half a turn about an axis that shakes, which
+    // nothing thins. The normal path reads a key there up to 0.004 degrees
+    // off, and the fast path, which the clip is keyed for, reads it finely.
+    let shake = |sample: f64| (sample * 12.9898).sin() * 43758.5453 % 1.0;
+    let scene = baked_scene(60.0, 120, |sample| {
+        let axis = [
+            0.6 + 0.1 * shake(sample),
+            0.64 + 0.1 * shake(sample + 0.5),
+            0.48,
+        ];
+        let turn = 179.95f64.to_radians() / math::length(&axis);
+        (
+            [0.0; 3],
+            math::from_rotation_vector(&axis.map(|part| part * turn)),
+        )
+    });
+    let (playback, keyframes) = check_played(&scene);
+    assert!(playback.is_nlerp);
+    assert_eq!(keyframes.len(), 120);
+    let sampler = Sampler::new(&scene).unwrap();
+    for key in &playback.keys["Bone"] {
+        let sample = math::quat_from_mat(&sampler.pose(0, key.0).rotation);
+        let apart = math::angle_between(&key.2, &sample);
+        assert!(
+            apart < 0.000001,
+            "key {} is read {apart} radians off",
+            key.0
+        );
+    }
 }
 
 #[test]

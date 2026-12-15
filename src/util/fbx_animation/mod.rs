@@ -40,7 +40,7 @@ mod math;
 mod reader;
 mod scene;
 
-use fit::{Easing, Easings, Samples};
+use fit::{Blend, Easing, Easings, Samples};
 use math::{Mat3, Vec3};
 use scene::{Interpolation, Scene, TICKS_PER_SECOND};
 use std::collections::{BTreeMap, BTreeSet};
@@ -116,6 +116,8 @@ struct Clip {
     /// Each bone's keys in order: the keyframe, the pose and its easing. A
     /// bone in `roblox_held` is the identity in every keyframe.
     keys: Vec<Vec<(usize, Pose, Easing)>>,
+    /// The blend of the path the keys are for, which they are written for.
+    blend: Blend,
 }
 
 /// Converts the FBX in `data` into a `.rbxm` holding one KeyframeSequence
@@ -232,6 +234,11 @@ fn clip_from_scene(scene: &Scene) -> anyhow::Result<Clip> {
             .map(|&sample| key_time(sample, scene.fps))
             .collect(),
         keys,
+        blend: if fitted.is_fast_path {
+            Blend::Nlerp
+        } else {
+            Blend::RotationVector
+        },
     })
 }
 
@@ -318,9 +325,9 @@ impl<'a> Sampler<'a> {
     }
 }
 
-fn cframe(pose: &Pose) -> CFrame {
+fn cframe(pose: &Pose, blend: Blend) -> CFrame {
     let [x, y, z] = pose.translation.map(|value| value as f32);
-    let rotation = fit::written(&pose.rotation);
+    let rotation = fit::written(&pose.rotation, blend);
     let row = |row: usize| {
         let [a, b, c] = rotation[row].map(|value| value as f32);
         Vector3::new(a, b, c)
@@ -349,7 +356,7 @@ fn pose_builder(clip: &Clip, keyframe: usize, bone: usize) -> Option<InstanceBui
         .ok()
         .map(|index| &keys[index]);
     let (cframe, weight, easing) = match key {
-        Some((_, pose, easing)) => (cframe(pose), 1.0f32, *easing),
+        Some((_, pose, easing)) => (cframe(pose, clip.blend), 1.0f32, *easing),
         // A pose that only carries the ones below it is skipped by its
         // weight of 0.
         None if !children.is_empty() => (CFrame::identity(), 0.0, Easing::Linear),
