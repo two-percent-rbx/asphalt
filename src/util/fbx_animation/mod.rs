@@ -27,6 +27,11 @@
 //! - `roblox_held`: bone names, comma-separated, none when missing. Each is an
 //!   identity pose of weight 1 in every keyframe, whatever its curves, so it
 //!   holds at rest over lower-priority animations.
+//! - `roblox_nlerp`: a bool, which a file exported from a KeyframeSequence
+//!   has: whether that sequence plays on Roblox's fast path, which blends two
+//!   keys by nlerp. The clip is keyed for that path when true and for the
+//!   normal path when false. A file without it, which has only its frames, is
+//!   keyed for whichever path needs fewer poses.
 
 use anyhow::{Context, bail};
 use log::warn;
@@ -174,7 +179,14 @@ fn clip_from_scene(scene: &Scene) -> anyhow::Result<Clip> {
             );
         }
     }
-    let fitted = fit::fit(&samples, count);
+    let named = scene.is_nlerp.map(|is_nlerp| {
+        if is_nlerp {
+            Blend::Nlerp
+        } else {
+            Blend::RotationVector
+        }
+    });
+    let fitted = fit::fit(&samples, count, named);
 
     // A held bone is keyed in every keyframe.
     let keyframe_samples: BTreeSet<usize> = [0, count - 1]

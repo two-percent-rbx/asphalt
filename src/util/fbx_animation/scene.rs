@@ -25,6 +25,9 @@ pub struct Scene {
     pub priority: Option<Priority>,
     /// The bones `roblox_held` names, by index, sorted.
     pub held: Vec<usize>,
+    /// `roblox_nlerp`: whether the sequence the file was exported from plays
+    /// on Roblox's fast path.
+    pub is_nlerp: Option<bool>,
 }
 
 pub struct Bone {
@@ -278,14 +281,15 @@ fn rotation_order(value: Option<i64>) -> anyhow::Result<[usize; 3]> {
     })
 }
 
-fn read_is_looped(property: &Property) -> anyhow::Result<bool> {
+/// The bool custom property `name` holds.
+fn read_bool(property: &Property, name: &str) -> anyhow::Result<bool> {
     if let Some(value) = property.as_i64() {
         return Ok(value != 0);
     }
     match property.as_bytes() {
         Some(b"true") => Ok(true),
         Some(b"false") => Ok(false),
-        _ => bail!("roblox_looped must be a bool"),
+        _ => bail!("{name} must be a bool"),
     }
 }
 
@@ -539,11 +543,17 @@ pub fn read(nodes: &[Node]) -> anyhow::Result<Scene> {
     let mut is_looped = None;
     let mut priority = None;
     let mut held = None;
+    let mut is_nlerp = None;
     for model in holders.iter().filter_map(|id| models.get(id)) {
         if is_looped.is_none()
             && let Some(property) = model.first("roblox_looped")
         {
-            is_looped = Some(read_is_looped(property)?);
+            is_looped = Some(read_bool(property, "roblox_looped")?);
+        }
+        if is_nlerp.is_none()
+            && let Some(property) = model.first("roblox_nlerp")
+        {
+            is_nlerp = Some(read_bool(property, "roblox_nlerp")?);
         }
         if priority.is_none()
             && let Some(property) = model.first("roblox_priority")
@@ -563,5 +573,6 @@ pub fn read(nodes: &[Node]) -> anyhow::Result<Scene> {
         is_looped,
         priority,
         held: held.unwrap_or_default(),
+        is_nlerp,
     })
 }

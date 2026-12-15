@@ -571,17 +571,6 @@ impl Samples {
         BETWEEN.map(|alpha| segment.at(alpha))
     }
 
-    /// Whether Roblox's two paths play keys at a sample and at the next
-    /// further apart than the tolerance, somewhere between the two.
-    fn is_blended_apart(&self, sample: usize) -> bool {
-        let nlerped = self.between(sample, Blend::Nlerp);
-        let turned = self.between(sample, Blend::RotationVector);
-        nlerped
-            .iter()
-            .zip(&turned)
-            .any(|(nlerped, turned)| !nlerped.is_near(turned, TOLERANCE))
-    }
-
     /// `tolerance` for a pose the normal path plays at `time`, in samples.
     /// Where the read is allowed for, the rotation may be further off by what
     /// a key there is read off its sample, and between two samples by that
@@ -1245,40 +1234,12 @@ fn fit_joint(
     (keys, evidence)
 }
 
-/// Whether a joint's samples, keyed for the normal path, look baked for the
-/// fast path, on a vote of its steps from one sample to the next.
-///
-/// A step is for it where the joint has a key at both samples and the two
-/// paths play those keys apart: a joint keyed by hand seldom has a key a
-/// sample after another, and if the clip is a bake, the normal path plays
-/// that step off it. A step is against it where the joint has no key at one
-/// of the samples, or has both and doesn't move between them: the fast path
-/// needs a key at every sample, and the normal path needed none there. A step
-/// the joint is keyed across and moves over, which the two paths play alike,
-/// is neither.
-///
-/// The joint looks baked when no more steps are against than for: always,
-/// then, when it is keyed at every sample and moves at each.
-fn looks_baked(samples: &Samples, keys: &[Key]) -> bool {
-    let moved_from: Vec<usize> = keys
-        .windows(2)
-        .filter(|pair| pair[1].0 == pair[0].0 + 1)
-        .map(|pair| pair[0].0)
-        .filter(|&first| !samples.exact[first].is_near(&samples.exact[first + 1], NOISE))
-        .collect();
-    let votes_for = moved_from
-        .iter()
-        .filter(|&&first| samples.is_blended_apart(first))
-        .count();
-    let votes_against = samples.exact.len() - 1 - moved_from.len();
-    !moved_from.is_empty() && votes_against <= votes_for
-}
-
-/// The widest even spacing, in samples, at which Linear keys on every joint
-/// play within float noise of every sample by nlerp, as Roblox's fast path
-/// blends them.
-fn fast_path_step(joints: &[Samples], count: usize) -> usize {
-    (2..count)
+/// Linear keys for Roblox's fast path, the same for every joint: at the
+/// widest even spacing, in samples, at which they play within float noise of
+/// every sample by nlerp, as that path blends them, and at every sample when
+/// no wider spacing does.
+fn fast_path_keys(joints: &[Samples], count: usize) -> Vec<Key> {
+    let step = (2..count)
         .rev()
         .filter(|&step| (count - 1).is_multiple_of(step))
         .find(|&step| {
@@ -1295,7 +1256,11 @@ fn fast_path_step(joints: &[Samples], count: usize) -> usize {
                 })
             })
         })
-        .unwrap_or(1)
+        .unwrap_or(1);
+    (0..count)
+        .step_by(step)
+        .map(|sample| (sample, Easings::of(Easing::Linear)))
+        .collect()
 }
 
 pub struct Fitted {
@@ -1304,6 +1269,9 @@ pub struct Fitted {
     /// Whether the keys are for Roblox's fast path: every joint keyed alike,
     /// evenly spaced, and to be Linear.
     pub is_fast_path: bool,
+    /// Whether the clip's file names the path. Keys for the normal path are
+    /// then never left to play on the fast one.
+    pub is_path_named: bool,
 }
 
 /// `fit` of each joint, by index. The joints are split evenly between as many
@@ -1336,22 +1304,48 @@ fn each_joint<S: Send, T: Send>(
     })
 }
 
-/// Fits keys to `count` samples of each joint, on whichever of Roblox's two
-/// paths needs fewer poses, the normal path on a tie, as it keeps easings.
+/// Fits keys to `count` samples of each joint, for one of Roblox's two
+/// paths.
 ///
-/// A bake is keyed for the fast path whatever the count. The two paths play
-/// alike at keys, so nothing in a clip's samples shows which one played
-/// between them: a clip whose samples show no keys (`Origin::Curves`) is
-/// taken as a bake when one of its joints looks baked (`looks_baked`), and
-/// keyed for the fast path its samples themselves play.
+/// The two paths play alike at keys, so nothing in a clip's samples shows
+/// which one played between them. A clip exported from a sequence names the
+/// path that sequence plays on (`named`), and is keyed for it, whatever the
+/// other would take.
 ///
-/// So a clip keyed by hand keeps its thinned keys and its easings through a
-/// joint's fast move, as long as the joint holds or is thinned for more steps
-/// than the move has, however many joints the clip has. A bake keeps its
-/// frames while its fast joint pauses or slows for no more steps than it has
-/// fast ones. A clip whose samples show keys stays on the normal path: a
-/// sequence that doesn't key every joint in every keyframe plays there.
-pub fn fit(joints: &[Samples], count: usize) -> Fitted {
+/// A clip that names none has no more than its samples, which either path
+/// plays. It is keyed for whichever needs fewer poses, the normal path on a
+/// tie, as it keeps easings.
+pub fn fit(joints: &[Samples], count: usize, named: Option<Blend>) -> Fitted {
+    let is_path_named = named.is_some();
+    let for_fast_path = |keys: Vec<Key>| Fitted {
+        joints: vec![keys; joints.len()],
+        is_fast_path: true,
+        is_path_named,
+    };
+    if named == Some(Blend::Nlerp) {
+        return for_fast_path(fast_path_keys(joints, count));
+    }
+    let normal = normal_path_keys(joints);
+    if named.is_none() {
+        let fast = fast_path_keys(joints, count);
+        let normal_poses: usize = normal.iter().map(Vec::len).sum();
+        if fast.len() * joints.len() < normal_poses {
+            return for_fast_path(fast);
+        }
+    }
+    Fitted {
+        joints: normal,
+        is_fast_path: false,
+        is_path_named,
+    }
+}
+
+/// Each joint's keys for the normal path.
+///
+/// What the clip was baked from, keys or curves, is read from its samples
+/// (`Origin`). That decides how each joint is thinned (`fit_joint`), and
+/// never the path.
+fn normal_path_keys(joints: &[Samples]) -> Vec<Vec<Key>> {
     // Fitted once to learn what the clip was baked from: keys, if its joints
     // show more samples of keys than of curves. A clip from curves is then
     // fitted as one.
@@ -1395,35 +1389,13 @@ pub fn fit(joints: &[Samples], count: usize) -> Fitted {
     for &sample in own_keys.iter().flatten() {
         *keyed.entry(sample).or_default() += 1;
     }
-    let normal: Vec<Vec<Key>> = each_joint(&mut searches, |index, search| {
+    each_joint(&mut searches, |index, search| {
         let mut shared = keyed.clone();
         for sample in &own_keys[index] {
             *shared.get_mut(sample).unwrap() -= 1;
         }
         fit_joint(search, &shared, origin).0
-    });
-
-    let step = fast_path_step(joints, count);
-    let fast: Vec<Key> = (0..count)
-        .step_by(step)
-        .map(|sample| (sample, Easings::of(Easing::Linear)))
-        .collect();
-    let normal_poses: usize = normal.iter().map(Vec::len).sum();
-    let is_baked = origin == Origin::Curves
-        && joints
-            .iter()
-            .zip(&normal)
-            .any(|(samples, keys)| looks_baked(samples, keys));
-    if fast.len() * joints.len() < normal_poses || is_baked {
-        return Fitted {
-            joints: vec![fast; joints.len()],
-            is_fast_path: true,
-        };
-    }
-    Fitted {
-        joints: normal,
-        is_fast_path: false,
-    }
+    })
 }
 
 /// A gap between keyframes this far off the mean gap, in percent, keeps a
@@ -1451,11 +1423,12 @@ fn may_be_evenly_spaced(at: &[usize]) -> bool {
 ///
 /// `fitted` is the fitted joints, with `samples` theirs in the same order, and
 /// `held` the keys of joints held at rest. When the picks may play on
-/// Roblox's fast path, and the fitted joints don't play within the tolerance
-/// there, the last key of the first joint is made Cubic, which shapes nothing
-/// and keeps the sequence off that path. Keys fitted on the normal path play
-/// there only if they are evenly spaced, as the fast path moves the others,
-/// and only if none is written for the normal path alone (`written`).
+/// Roblox's fast path, the last key of the first joint is made Cubic, which
+/// shapes nothing and keeps the sequence off that path. They are left as they
+/// are only when the clip's file names no path and the fitted joints play
+/// within the tolerance there. Keys fitted on the normal path play there only
+/// if they are evenly spaced, as the fast path moves the others, and only if
+/// none is written for the normal path alone (`written`).
 pub fn pick_easings(
     fitted: &Fitted,
     held: &[Vec<Key>],
@@ -1555,7 +1528,8 @@ pub fn pick_easings(
         && may_be_evenly_spaced(&at);
     if may_be_fast {
         let is_even = at.windows(2).all(|pair| pair[1] - pair[0] == at[1] - at[0]);
-        let holds_by_nlerp = is_even
+        let holds_by_nlerp = !fitted.is_path_named
+            && is_even
             && samples.iter().all(|samples| {
                 samples.is_written_alike
                     && at.windows(2).all(|pair| {
@@ -1847,11 +1821,44 @@ mod tests {
     #[test]
     fn joints_don_t_follow_one_to_a_key_it_doesn_t_keep() {
         let joints = [turning(0.06, BEND, 0.2), turning(1.0, 0.0, 50.0)];
-        let fitted = fit(&joints, 20);
+        let fitted = fit(&joints, 20, None);
         assert!(!fitted.is_fast_path);
         for (index, keys) in fitted.joints.iter().enumerate() {
             let at: Vec<usize> = keys.iter().map(|key| key.0).collect();
             assert_eq!(at, [0, 10, 11, 19], "joint {index}");
+        }
+    }
+
+    #[test]
+    fn a_clip_is_fitted_for_the_path_named_or_the_one_of_fewer_poses() {
+        // A joint that jumps about, which either path keys at each of its 12
+        // samples, and one that turns steadily, which the normal path keys at
+        // its ends.
+        let jumping = || {
+            joint(12, |sample| {
+                ([0.0; 3], [5.0 * (sample * sample % 7) as f64, 0.0, 0.0])
+            })
+        };
+        let steady = || joint(12, |sample| ([0.0; 3], [sample as f64, 0.0, 0.0]));
+        let poses = |fitted: &Fitted| -> usize { fitted.joints.iter().map(Vec::len).sum() };
+
+        let both = [jumping(), steady()];
+        let fast = fit(&both, 12, Some(Blend::Nlerp));
+        assert!(fast.is_fast_path);
+        assert_eq!(poses(&fast), 24);
+        for named in [Some(Blend::RotationVector), None] {
+            let normal = fit(&both, 12, named);
+            assert!(!normal.is_fast_path);
+            assert_eq!(poses(&normal), 14);
+        }
+
+        // Alone, the first joint has 12 poses on either path.
+        let alone = [jumping()];
+        assert!(fit(&alone, 12, Some(Blend::Nlerp)).is_fast_path);
+        for named in [Some(Blend::RotationVector), None] {
+            let normal = fit(&alone, 12, named);
+            assert!(!normal.is_fast_path);
+            assert_eq!(poses(&normal), 12);
         }
     }
 
@@ -2001,18 +2008,22 @@ mod tests {
                 rotation: matrix(&[0.6, 0.0, 0.8].map(|axis| axis * (degrees + more).to_radians())),
             }))
         };
-        let last_easing = |samples: Samples| {
+        let last_easing = |samples: Samples, is_path_named: bool| {
             let linear = Easings::of(Easing::Linear);
             let fitted = Fitted {
                 joints: vec![vec![(0, linear), (1, linear)]],
                 is_fast_path: false,
+                is_path_named,
             };
             pick_easings(&fitted, &[], &[samples])[0][1].1
         };
         assert!(turned(120.0).is_written_alike);
-        assert_eq!(last_easing(turned(120.0)), Easing::Linear);
+        assert_eq!(last_easing(turned(120.0), false), Easing::Linear);
         assert!(!turned(179.95).is_written_alike);
-        assert_eq!(last_easing(turned(179.95)), Easing::CubicInOut);
+        assert_eq!(last_easing(turned(179.95), false), Easing::CubicInOut);
+        // A clip whose file names the normal path is always kept off the
+        // fast one.
+        assert_eq!(last_easing(turned(120.0), true), Easing::CubicInOut);
     }
 
     #[test]

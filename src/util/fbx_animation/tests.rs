@@ -515,6 +515,7 @@ fn test_scene() -> Scene {
         is_looped: None,
         priority: None,
         held: Vec::new(),
+        is_nlerp: None,
     }
 }
 
@@ -815,6 +816,7 @@ fn baked_scene(fps: f64, count: usize, pose: impl Fn(f64) -> (Vec3, Quat)) -> Sc
         is_looped: None,
         priority: None,
         held: Vec::new(),
+        is_nlerp: None,
     }
 }
 
@@ -1098,6 +1100,7 @@ fn arm_and_fist_scene(
         is_looped: None,
         priority: None,
         held: Vec::new(),
+        is_nlerp: None,
     }
 }
 
@@ -1196,7 +1199,8 @@ fn wave(degrees: f64, period: f64) -> impl Fn(f64) -> (Vec3, Quat) {
 }
 
 /// A scene of `scene`'s bones, each one that `playback` has keys of baked
-/// from what it plays at every frame of `count`.
+/// from what it plays at every frame of `count`. It names the path
+/// `playback` is played on, as the export of a sequence does.
 fn rebaked(scene: &Scene, playback: &Playback, count: usize) -> Scene {
     let bones = scene
         .bones
@@ -1221,6 +1225,7 @@ fn rebaked(scene: &Scene, playback: &Playback, count: usize) -> Scene {
         is_looped: scene.is_looped,
         priority: scene.priority,
         held: scene.held.clone(),
+        is_nlerp: Some(playback.is_nlerp),
     }
 }
 
@@ -1228,27 +1233,26 @@ fn rebaked(scene: &Scene, playback: &Playback, count: usize) -> Scene {
 fn converting_what_a_clip_keyed_by_hand_plays_gives_the_same_keys() {
     // An Arm that sways, a little or a lot, beside a Fist that swings fast,
     // snaps, or waves and so is keyed at most frames; and Prime, a real bake
-    // of curves keyed by hand. Each is thinned to keys that only play near
-    // it, which its own export is then baked from. Two need a keyframe at
-    // every frame all the same, the fastest wave and Prime, and are keyed at
-    // their frames for the fast path.
+    // of curves keyed by hand. None names a path, and each is thinned on the
+    // normal path to keys that only play near it, which its own export is
+    // then baked from.
     let prime = scene::read(&reader::read(&fixture("prime.fbx")).unwrap()).unwrap();
     let scenes = [
-        (arm_and_fist_scene(sway(2.0, 0.02), swing(90.0)), false),
-        (arm_and_fist_scene(sway(0.5, 0.0), swing(90.0)), false),
-        (arm_and_fist_scene(sway(0.5, 0.0), snap(90.0)), false),
-        (arm_and_fist_scene(sway(0.05, 0.0), wave(90.0, 20.0)), false),
-        (arm_and_fist_scene(sway(0.2, 0.0), wave(10.0, 9.0)), false),
-        (arm_and_fist_scene(sway(0.5, 0.0), wave(60.0, 3.0)), true),
-        (arm_and_fist_scene(sway(2.0, 0.02), wave(40.0, 60.0)), false),
-        (prime, true),
+        arm_and_fist_scene(sway(2.0, 0.02), swing(90.0)),
+        arm_and_fist_scene(sway(0.5, 0.0), swing(90.0)),
+        arm_and_fist_scene(sway(0.5, 0.0), snap(90.0)),
+        arm_and_fist_scene(sway(0.05, 0.0), wave(90.0, 20.0)),
+        arm_and_fist_scene(sway(0.2, 0.0), wave(10.0, 9.0)),
+        arm_and_fist_scene(sway(0.5, 0.0), wave(60.0, 3.0)),
+        arm_and_fist_scene(sway(2.0, 0.02), wave(40.0, 60.0)),
+        prime,
     ];
-    for (index, (scene, is_keyed_at_every_frame)) in scenes.iter().enumerate() {
+    for (index, scene) in scenes.iter().enumerate() {
         let count = Sampler::new(scene).unwrap().count;
         let (playback, keyframes) = written(scene);
-        assert_eq!(playback.is_nlerp, *is_keyed_at_every_frame, "scene {index}");
+        assert!(!playback.is_nlerp, "scene {index}");
         let (again, again_keyframes) = written(&rebaked(scene, &playback, count));
-        assert_eq!(again.is_nlerp, playback.is_nlerp, "scene {index}");
+        assert!(!again.is_nlerp, "scene {index}");
 
         let times = |keyframes: &[(f32, Vec<DecodedPose>)]| -> Vec<f32> {
             keyframes.iter().map(|(time, _)| *time).collect()
@@ -1298,6 +1302,7 @@ fn a_key_a_joint_plays_nearly_the_same_without_comes_back_where_others_are_keyed
         is_looped: None,
         priority: None,
         held: Vec::new(),
+        is_nlerp: None,
     };
 
     let samples = |playback: &Playback, name: &str| -> Vec<i64> {
@@ -1338,6 +1343,7 @@ fn easing_out_scene() -> Scene {
         is_looped: None,
         priority: None,
         held: Vec::new(),
+        is_nlerp: None,
     }
 }
 
@@ -1400,10 +1406,23 @@ fn an_nlerp_sequence_comes_back_on_the_fast_path() {
         let to_rotation = math::same_side(&from.1, &to.1);
         ([0.0; 3], math::nlerp(&from.1, &to_rotation, alpha))
     };
-    let scene = baked_scene(60.0, 25, nlerped);
-    let (playback, keyframes) = check_played_against(&scene, |_, sample| nlerped(sample));
-    assert!(playback.is_nlerp);
-    assert_eq!(keyframes.len(), 7);
+    // With no path named, the fast path's 7 poses are fewer.
+    for is_nlerp in [None, Some(true)] {
+        let scene = Scene {
+            is_nlerp,
+            ..baked_scene(60.0, 25, nlerped)
+        };
+        let (playback, keyframes) = check_played_against(&scene, |_, sample| nlerped(sample));
+        assert!(playback.is_nlerp);
+        assert_eq!(keyframes.len(), 7);
+    }
+    let scene = Scene {
+        is_nlerp: Some(false),
+        ..baked_scene(60.0, 25, nlerped)
+    };
+    let (playback, keyframes) = check_played(&scene);
+    assert!(!playback.is_nlerp);
+    assert!(keyframes.len() > 7);
 }
 
 /// A bone that turns 20 degrees a frame times `scale`, a third less to two
@@ -1419,39 +1438,67 @@ fn turning(scale: f64) -> impl Fn(f64) -> (Vec3, Quat) {
 }
 
 #[test]
-fn a_bake_is_keyed_for_the_fast_path_beside_joints_the_normal_path_thins() {
-    // A Fist with a key at every frame of a fast-path bake, which nothing
-    // thins. Between two frames the rotation vector's blend of them is up to
-    // 0.015 degrees from the nlerp the bake plays at the least `scale`, and
-    // 0.38 at the most. The Arm sways, which the normal path thins to a sixth
-    // of its frames, or is held off its rest, which it keys at both ends.
+fn a_clip_is_keyed_for_the_path_its_file_names() {
+    // A Fist that turns fast at every frame beside an Arm that sways. Between
+    // two frames the Fist's rotation vectors blend up to 0.09 degrees from
+    // its nlerp, so the two paths play its frames apart.
+    let scene = |is_nlerp: Option<bool>| Scene {
+        is_nlerp,
+        ..arm_and_fist_scene(sway(2.0, 0.02), turning(0.6))
+    };
+    let keys_of = |playback: &Playback, name: &str| -> Vec<(usize, Easing)> {
+        let keys = playback.keys[name].iter();
+        keys.map(|key| (key.0, key.3)).collect()
+    };
+
+    let fast = scene(Some(true));
+    let (playback, keyframes) = check_played_against(&fast, blended(&fast, fit::Blend::Nlerp));
+    assert!(playback.is_nlerp);
+    assert_eq!(keyframes.len(), 240);
+    assert_eq!(keys_of(&playback, "Arm").len(), 240);
+
+    let normal = scene(Some(false));
+    let turned = blended(&normal, fit::Blend::RotationVector);
+    let (playback, keyframes) = check_played_against(&normal, turned);
+    assert!(!playback.is_nlerp);
+    assert_eq!(keyframes.len(), 240);
+    assert_eq!(keys_of(&playback, "Fist").len(), 240);
+    assert!(keys_of(&playback, "Arm").len() <= 48);
+
+    // The normal path's poses are the fewer, so it is keyed the same.
+    let (unnamed, unnamed_keyframes) = check_played(&scene(None));
+    assert!(!unnamed.is_nlerp);
+    assert_eq!(unnamed_keyframes.len(), 240);
+    for name in ["Arm", "Fist"] {
+        assert_eq!(keys_of(&unnamed, name), keys_of(&playback, name), "{name}");
+    }
+}
+
+#[test]
+fn a_bake_that_names_the_fast_path_is_keyed_at_every_frame() {
+    // A Fist with a key at every frame of a fast-path bake. Between two
+    // frames the rotation vector's blend of them is up to 0.015 degrees from
+    // the nlerp the bake plays at the least `scale`, and 0.38 at the most. It
+    // turns all clip long, or is held for `pause` frames from frame 100,
+    // where the normal path would need no key of it. The Arm sways, which
+    // that path would thin to a sixth of its frames, or is held off its rest.
     let held = |_| {
         (
             [0.1, 0.0, 0.0],
             math::from_rotation_vector(&[0.3, 0.2, 0.1]),
         )
     };
-    for scale in [0.25, 0.4, 0.6, 1.0] {
-        let scenes = [
-            baked_scene(60.0, 240, turning(scale)),
-            arm_and_fist_scene(sway(2.0, 0.02), turning(scale)),
-            arm_and_fist_scene(held, turning(scale)),
-        ];
-        for (index, scene) in scenes.iter().enumerate() {
-            let (playback, keyframes) =
-                check_played_against(scene, blended(scene, fit::Blend::Nlerp));
-            assert!(playback.is_nlerp, "scene {index} at {scale}");
-            assert_eq!(keyframes.len(), 240);
-        }
-    }
-}
-
-#[test]
-fn a_bake_stays_on_the_fast_path_while_its_fast_joint_pauses() {
-    // The same Fist, held for `pause` frames from frame 100, where the normal
-    // path needs no key of it. The two paths play 42 of its steps apart at
-    // the lesser `scale` and 207 at the greater.
-    for (scale, pause) in [(0.25, 2), (0.25, 40), (0.6, 2), (0.6, 100)] {
+    let bakes = [
+        (0.25, 0),
+        (0.4, 0),
+        (0.6, 0),
+        (1.0, 0),
+        (0.25, 2),
+        (0.25, 80),
+        (0.6, 2),
+        (0.6, 138),
+    ];
+    for (scale, pause) in bakes {
         let fist = move |sample: f64| {
             let turned = if sample <= 100.0 {
                 sample
@@ -1463,82 +1510,22 @@ fn a_bake_stays_on_the_fast_path_while_its_fast_joint_pauses() {
         let scenes = [
             baked_scene(60.0, 240, fist),
             arm_and_fist_scene(sway(2.0, 0.02), fist),
+            arm_and_fist_scene(held, fist),
         ];
-        for (index, scene) in scenes.iter().enumerate() {
+        for (index, scene) in scenes.into_iter().enumerate() {
+            let scene = Scene {
+                is_nlerp: Some(true),
+                ..scene
+            };
             let (playback, keyframes) =
-                check_played_against(scene, blended(scene, fit::Blend::Nlerp));
+                check_played_against(&scene, blended(&scene, fit::Blend::Nlerp));
             assert!(
                 playback.is_nlerp,
-                "scene {index} at {scale}, paused for {pause}"
+                "scene {index} at {scale}, held for {pause}"
             );
             assert_eq!(keyframes.len(), 240);
         }
     }
-}
-
-#[test]
-fn a_joint_that_holds_for_more_steps_than_it_is_fast_for_stays_on_the_normal_path() {
-    // A Fist that turns for `steps` steps, each of which the two paths play
-    // apart, and holds for the rest of the clip. It is a bake from as many
-    // steps of the one as of the other.
-    let fist = |steps: usize| move |sample: f64| turning(1.0)(sample.min(steps as f64));
-    for (steps, is_baked) in [(8, false), (119, false), (120, true)] {
-        let scenes = [
-            baked_scene(60.0, 241, fist(steps)),
-            arm_and_fist_scene(sway(2.0, 0.02), fist(steps)),
-        ];
-        for (index, scene) in scenes.iter().enumerate() {
-            let (playback, keyframes) = check_played(scene);
-            assert_eq!(playback.is_nlerp, is_baked, "scene {index}, {steps} steps");
-            if !is_baked {
-                assert!(
-                    keyframes.len() <= steps + 48,
-                    "{} keyframes",
-                    keyframes.len()
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn a_fast_move_leaves_a_clip_of_many_joints_thinned() {
-    // Fifteen joints. All but the first sway out of step with each other, so
-    // that nearly every frame has a key of one of them. The first holds,
-    // turns fast for 100 frames and holds again, and where it holds it is
-    // keyed where the others are: those steps, which it doesn't move over,
-    // are against a bake.
-    const JOINTS: usize = 15;
-    let mut bones = vec![bone("Root", None, (1..=JOINTS).collect(), None)];
-    bones.push(baked_bone("Joint0", Some(0), 60.0, 240, |sample| {
-        turning(0.6)(sample.clamp(80.0, 180.0))
-    }));
-    for joint in 1..JOINTS {
-        let (period, phase) = (17.0 + 3.7 * joint as f64, 1.3 * joint as f64);
-        let turn = (2.0 + 0.3 * joint as f64).to_radians();
-        let name = format!("Joint{joint}");
-        bones.push(baked_bone(&name, Some(0), 60.0, 240, |sample| {
-            let along = (sample / period + phase).sin();
-            let across = (sample / (period * 0.6) + phase).cos();
-            (
-                [0.01 * along, 0.0, 0.01 * across],
-                math::from_rotation_vector(&[turn * along, 0.4 * turn * across, 0.0]),
-            )
-        }));
-    }
-    let scene = Scene {
-        fps: 60.0,
-        bones,
-        is_looped: None,
-        priority: None,
-        held: Vec::new(),
-    };
-    let (playback, keyframes) = check_played(&scene);
-    assert!(!playback.is_nlerp);
-    assert!(keyframes.len() >= 228, "{} keyframes", keyframes.len());
-    assert!(playback.keys["Joint0"].len() >= 180);
-    let poses: usize = playback.keys.values().map(Vec::len).sum();
-    assert!(poses <= JOINTS * 240 / 3, "{poses} poses");
 }
 
 /// A KeyframeSequence's key: a sample, a translation, a rotation vector and
@@ -1549,7 +1536,7 @@ type SequenceKey = (usize, Vec3, Vec3, Easing);
 type KeyedJoint<'a> = (&'a str, &'a [SequenceKey]);
 
 /// Four seconds of joints baked at every frame from what Roblox's normal
-/// path plays of each one's keys.
+/// path plays of each one's keys, in a file that names that path.
 fn keyed_scene(joints: &[KeyedJoint]) -> Scene {
     let mut bones = vec![bone("Root", None, (1..=joints.len()).collect(), None)];
     for &(name, keys) in joints {
@@ -1563,7 +1550,26 @@ fn keyed_scene(joints: &[KeyedJoint]) -> Scene {
         is_looped: None,
         priority: None,
         held: Vec::new(),
+        is_nlerp: Some(false),
     }
+}
+
+/// How far `playback` turns a joint from what its keys play, in radians past
+/// what keys at the two frames around are read off: the farthest of every
+/// frame of a `keyed_scene` and three times between each two.
+fn farthest_turn(playback: &Playback, joints: &[KeyedJoint]) -> f64 {
+    let turns = joints.iter().flat_map(|&(name, keys)| {
+        (0..=4 * 239).map(move |quarter| {
+            let sample = f64::from(quarter) / 4.0;
+            let (_, played) = playback.sample(name, sample / 60.0).unwrap();
+            let read_error = |whole: f64| read_error(&eased(keys, whole).1);
+            let share = sample.fract();
+            let read_error =
+                read_error(sample.floor()) * (1.0 - share) + read_error(sample.ceil()) * share;
+            math::angle_between(&played, &eased(keys, sample).1) - read_error
+        })
+    });
+    turns.fold(0.0, f64::max)
 }
 
 /// `check_played` of a `keyed_scene` against what its keys play.
@@ -1631,13 +1637,50 @@ fn fast_moves_keyed_by_hand_stay_on_the_normal_path() {
 }
 
 #[test]
+fn keys_the_fast_path_would_take_are_left_to_it_only_when_no_path_is_named() {
+    // A Fist that turns nine degrees between two Linear keys, which nlerp
+    // plays within the tolerance: the keys come back all Linear and evenly
+    // spaced, as the fast path takes them.
+    let fist: [SequenceKey; 2] = [
+        (0, [0.0; 3], [0.1, 0.05, 0.0], Easing::Linear),
+        (239, [0.0; 3], [0.25, 0.1, 0.02], Easing::Linear),
+    ];
+    let joints: [KeyedJoint; 1] = [("Fist", &fist)];
+    let easings = |playback: &Playback| -> Vec<(usize, Easing)> {
+        let keys = playback.keys["Fist"].iter();
+        keys.map(|key| (key.0, key.3)).collect()
+    };
+
+    // A file that names the normal path: the last key is made Cubic.
+    let (playback, _) = check_keyed(&joints, false);
+    assert!(!playback.is_nlerp);
+    assert_eq!(
+        easings(&playback),
+        [(0, Easing::Linear), (1, Easing::CubicInOut)]
+    );
+
+    // The same frames in a file that names none play near them on either.
+    let unnamed = Scene {
+        is_nlerp: None,
+        ..keyed_scene(&joints)
+    };
+    let (playback, _) = check_played_against(&unnamed, |_, sample| eased(&fist, sample));
+    assert!(playback.is_nlerp);
+    assert_eq!(
+        easings(&playback),
+        [(0, Easing::Linear), (1, Easing::Linear)]
+    );
+}
+
+#[test]
 fn a_joint_keyed_at_nearly_every_frame_stays_on_the_normal_path() {
-    // A Fist keyed Linear at every frame but `gaps` of them, so off the fast
-    // path, turning 3 to 13 degrees a frame about an axis that tilts. Where
-    // it is fastest the rotation vector's blend of two frames, which it
-    // plays, is 0.017 degrees from their nlerp. Beside an Arm keyed by hand
-    // it has no gap, or the Arm has a key in each: every frame is then a
-    // keyframe, and the Arm's keys show the sequence isn't the fast path's.
+    // A Fist keyed Linear at every frame but `gaps` of them, turning 3 to 13
+    // degrees a frame about an axis that tilts, in a sequence that plays on
+    // the normal path: its keyframes are uneven, or with no gap its last key
+    // is Cubic, which shapes nothing. Where it is fastest the rotation
+    // vector's blend of two frames, which it plays, is 0.017 degrees from
+    // their nlerp. It comes back within float noise, 0.000005 radians, of
+    // what its keys play.
     let fist = |gaps: usize| -> Vec<SequenceKey> {
         (0..240)
             .filter(|&frame| gaps == 0 || frame == 0 || frame % (240 / (gaps + 1)) != 0)
@@ -1648,32 +1691,44 @@ fn a_joint_keyed_at_nearly_every_frame_stays_on_the_normal_path() {
                     0.2 * (sample / 5.0).sin(),
                     0.0,
                 ];
-                (frame, [0.0; 3], turn, Easing::Linear)
+                let easing = if gaps == 0 && frame == 239 {
+                    Easing::CubicInOut
+                } else {
+                    Easing::Linear
+                };
+                (frame, [0.0; 3], turn, easing)
             })
             .collect()
     };
     let keys_of = |playback: &Playback, name: &str| playback.keys[name].len();
-    for gaps in 1..=4 {
+    for gaps in 0..=4 {
         let fist = fist(gaps);
-        let (playback, _) = check_keyed(&[("Fist", &fist)], false);
+        let joints: [KeyedJoint; 1] = [("Fist", &fist)];
+        let (playback, _) = check_keyed(&joints, false);
         assert!(!playback.is_nlerp, "{gaps} gaps");
         assert_eq!(keys_of(&playback, "Fist"), 240 - gaps);
+        let farthest = farthest_turn(&playback, &joints);
+        assert!(farthest <= 0.000005, "{farthest} radians, {gaps} gaps");
     }
+    // Beside an Arm keyed by hand, which has a key in each of its gaps.
     for gaps in [0, 1, 3] {
         let fist = fist(gaps);
-        let (playback, keyframes) = check_keyed(&[("Arm", &SWAY_KEYS), ("Fist", &fist)], false);
+        let joints: [KeyedJoint; 2] = [("Arm", &SWAY_KEYS), ("Fist", &fist)];
+        let (playback, keyframes) = check_keyed(&joints, false);
         assert!(!playback.is_nlerp, "{gaps} gaps beside the Arm");
         assert_eq!(keyframes.len(), 240);
         assert_eq!(keys_of(&playback, "Fist"), 240 - gaps);
         assert_eq!(keys_of(&playback, "Arm"), 5);
+        let farthest = farthest_turn(&playback, &joints);
+        assert!(farthest <= 0.000005, "{farthest} radians, {gaps} gaps");
     }
 }
 
 #[test]
 fn a_bake_near_half_a_turn_is_keyed_as_the_fast_path_reads_it() {
-    // A bone just short of half a turn about an axis that shakes, which
-    // nothing thins. The normal path reads a key there up to 0.004 degrees
-    // off, and the fast path, which the clip is keyed for, reads it finely.
+    // A bone just short of half a turn about an axis that shakes, in a file
+    // that names the fast path. The normal path reads a key there up to 0.004
+    // degrees off, and the fast path reads it finely.
     let shake = |sample: f64| (sample * 12.9898).sin() * 43758.5453 % 1.0;
     let scene = baked_scene(60.0, 120, |sample| {
         let axis = [
@@ -1687,6 +1742,10 @@ fn a_bake_near_half_a_turn_is_keyed_as_the_fast_path_reads_it() {
             math::from_rotation_vector(&axis.map(|part| part * turn)),
         )
     });
+    let scene = Scene {
+        is_nlerp: Some(true),
+        ..scene
+    };
     let (playback, keyframes) = check_played(&scene);
     assert!(playback.is_nlerp);
     assert_eq!(keyframes.len(), 120);
@@ -1748,6 +1807,7 @@ fn noise_scene() -> Scene {
         is_looped: None,
         priority: None,
         held: Vec::new(),
+        is_nlerp: None,
     }
 }
 
@@ -1802,6 +1862,7 @@ fn off_rest_scene(radians: f64, studs: f64) -> Scene {
         is_looped: None,
         priority: None,
         held: Vec::new(),
+        is_nlerp: None,
     }
 }
 
@@ -1990,6 +2051,32 @@ fn clip_settings_from_a_numeric_priority() {
     let (is_looped, priority) = converted_settings(&nodes);
     assert_eq!(is_looped, Variant::Bool(false));
     assert_eq!(priority, Variant::Enum(Enum::from_u32(4)));
+}
+
+#[test]
+fn the_path_a_file_names_is_read_from_roblox_nlerp() {
+    let is_nlerp = |property: Option<(&str, &str, Property)>| {
+        scene::read(&settings_fbx(property, None)).map(|scene| scene.is_nlerp)
+    };
+    let named = |value: Property| is_nlerp(Some(("roblox_nlerp", "bool", value)));
+    assert_eq!(is_nlerp(None).unwrap(), None);
+    assert_eq!(named(Property::I32(1)).unwrap(), Some(true));
+    assert_eq!(named(Property::I32(0)).unwrap(), Some(false));
+    for value in [string("fast"), Property::F64(0.5)] {
+        let error = named(value).err().unwrap();
+        assert!(error.to_string().contains("roblox_nlerp must be a bool"));
+    }
+}
+
+#[test]
+fn the_fixture_names_no_path_and_is_thinned_on_the_normal_path() {
+    let scene = scene::read(&reader::read(&fixture("prime.fbx")).unwrap()).unwrap();
+    assert_eq!(scene.is_nlerp, None);
+    let (playback, keyframes) = written(&scene);
+    assert!(!playback.is_nlerp);
+    assert_eq!(keyframes.len(), 74);
+    let poses: usize = playback.keys.values().map(Vec::len).sum();
+    assert!(poses < 8 * 74, "{poses} poses");
 }
 
 #[test]
