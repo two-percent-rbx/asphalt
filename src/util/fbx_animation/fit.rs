@@ -22,7 +22,13 @@ use super::{
     Pose,
     math::{self, Mat3, Quat, Vec3},
 };
-use std::{cmp::Ordering, collections::BTreeMap, num::NonZero, sync::LazyLock, thread};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet},
+    num::NonZero,
+    sync::LazyLock,
+    thread,
+};
 
 /// A played pose may be this far from the sample it stands for, in the units
 /// of the bones' translation (studs).
@@ -1299,17 +1305,21 @@ fn each_joint<S: Send, T: Send>(
     })
 }
 
-/// A clip that moves is a bake when the normal path keys this many of every
-/// hundred of its poses, or more.
-const BAKED_PERCENT: usize = 99;
-
 /// Fits keys to `count` samples of each joint, on whichever of Roblox's two
 /// paths needs fewer poses, the normal path on a tie, as it keeps easings.
 ///
-/// A bake is keyed for the fast path whatever the count. It has a key at
-/// every frame, and the two paths play alike at keys, so nothing in its
-/// frames shows which path it was baked from. Roblox plays a sequence keyed
-/// at every frame on the fast path, so that is the likelier.
+/// A bake is keyed for the fast path whatever the count: a clip that moves,
+/// whose samples show no keys (`Origin::Curves`), and which the normal path
+/// still keys at every sample once each joint is thinned to the tolerance.
+/// The fast path has a keyframe at every sample too, with every joint keyed
+/// in it, so it needs no keyframe more. The two paths play alike at keys, so
+/// nothing in a bake's samples shows which one played between them. Roblox
+/// plays a sequence keyed at every frame on the fast path, so that is the
+/// likelier, and keyed for it the samples themselves play.
+///
+/// A clip with a sample no joint needs a key at stays on the normal path,
+/// however fast a joint turns elsewhere, as does one whose samples show keys:
+/// a sequence that doesn't key every joint in every keyframe plays there.
 pub fn fit(joints: &[Samples], count: usize) -> Fitted {
     // Fitted once to learn what the clip was baked from: keys, if its joints
     // show more samples of keys than of curves. A clip from curves is then
@@ -1368,8 +1378,9 @@ pub fn fit(joints: &[Samples], count: usize) -> Fitted {
         .map(|sample| (sample, Easings::of(Easing::Linear)))
         .collect();
     let normal_poses: usize = normal.iter().map(Vec::len).sum();
+    let keyframes: BTreeSet<usize> = normal.iter().flatten().map(|key| key.0).collect();
     let is_baked =
-        !joints.iter().all(is_still) && normal_poses * 100 >= count * joints.len() * BAKED_PERCENT;
+        origin == Origin::Curves && keyframes.len() == count && !joints.iter().all(is_still);
     if fast.len() * joints.len() < normal_poses || is_baked {
         return Fitted {
             joints: vec![fast; joints.len()],
