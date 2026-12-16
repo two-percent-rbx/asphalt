@@ -797,15 +797,25 @@ fn local_watch_syncs_again_on_change() {
     project.write_config(local_config());
     project.add_file_at("input/animations/prime.fbx", "fbx/prime.fbx");
 
-    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin!())
-        .args(["sync", "local", "--watch"])
-        .current_dir(project.dir.path())
-        .env("ASPHALT_TEST", "true")
-        .env_remove("ASPHALT_API_KEY")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
+    struct KillOnDrop(std::process::Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let _child = KillOnDrop(
+        std::process::Command::new(assert_cmd::cargo::cargo_bin!())
+            .args(["sync", "local", "--watch"])
+            .current_dir(project.dir.path())
+            .env("ASPHALT_TEST", "true")
+            .env_remove("ASPHALT_API_KEY")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
 
     let wait_for = |path: &str, should_exist: bool| {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
@@ -827,8 +837,41 @@ fn local_watch_syncs_again_on_change() {
     fs::remove_file(project.dir.child("input/animations/prime.fbx").path()).unwrap();
     wait_for("output/assets_local/animations/prime.rbxm", false);
 
-    child.kill().unwrap();
-    child.wait().unwrap();
+    // Only the lockfile changes after this sync, which shows it's watched.
+    let sound = project.add_file_at("input/sounds/hit.ogg", "test1.png");
+    project.add_file_at("input/animations/third.fbx", "fbx/prime.fbx");
+    wait_for("output/assets_local/animations/third.rbxm", true);
+    std::thread::sleep(std::time::Duration::from_millis(500));
+
+    project.write_lockfile({
+        let mut table = toml::Table::new();
+        table.insert("version".into(), 2.into());
+        table.insert("inputs".into(), {
+            let mut inputs = toml::Table::new();
+            inputs.insert("assets".into(), {
+                let mut assets = toml::Table::new();
+                assets.insert(hash(&sound), {
+                    let mut entry = toml::Table::new();
+                    entry.insert("asset_id".into(), toml::Value::Integer(777));
+                    entry.into()
+                });
+                assets.into()
+            });
+            inputs.into()
+        });
+        table
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !fs::read_to_string(project.dir.child("output/assets.luau").path())
+        .unwrap()
+        .contains("rbxassetid://777")
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Timed out waiting for the lockfile's id"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 }
 
 #[test]

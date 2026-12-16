@@ -251,7 +251,7 @@ local assets = {
 
 The module finds the folder by the path from the module's directory to `local_path`, and an `init` module stands for its directory, so the Rojo project must map the two the same way as the file system. With the default `local_path` the folder sits beside the generated code, so a project that maps `output_path` gets it for free. Run `cloud` again before publishing: it writes ids in place of the instances.
 
-`asphalt sync local --watch` syncs again whenever a file an input matches, or `asphalt.toml`, changes, so a dev script can start it once in the background.
+`asphalt sync local --watch` syncs again whenever a file an input matches, `asphalt.toml` or `asphalt.lock.toml` changes, so a dev script can start it once in the background, and ids from a `cloud` sync show up. It watches each input's folder, and the project directory without its subfolders, so folders like `node_modules` aren't watched. An input folder made after the watch starts is picked up when it's created at the project's top level; restart the watch for one made deeper.
 
 ## Code Generation
 
