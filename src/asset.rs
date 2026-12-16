@@ -263,8 +263,6 @@ pub struct LocalInstance {
     pub path: RelativePathBuf,
     /// The Luau and TypeScript type of the file's root instance
     pub type_name: &'static str,
-    /// The id in the lockfile, which the generated code uses outside Studio
-    pub asset_id: Option<u64>,
 }
 
 /// A file `sync local` wrote to Studio's content folder.
@@ -274,8 +272,6 @@ pub struct ContentFile {
     pub file: RelativePathBuf,
     /// The path `rbxasset://` starts from
     pub uri: String,
-    /// The id in the lockfile, which the generated code uses outside Studio
-    pub asset_id: Option<u64>,
 }
 
 impl fmt::Display for AssetRef {

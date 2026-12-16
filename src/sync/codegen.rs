@@ -1,7 +1,10 @@
 use crate::{asset::AssetRef, config};
 use anyhow::bail;
 use relative_path::{RelativePath, RelativePathBuf};
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 pub enum Node {
     Table(BTreeMap<String, Node>),
@@ -9,18 +12,10 @@ pub enum Node {
     Content(String),
     #[allow(dead_code)]
     Number(u64),
-    /// An instance in the folder module, by the names from the module down,
-    /// with what `cloud` would generate for it, used outside Studio
+    /// An instance in the folder module, by the names from the module down
     Instance {
         path: Vec<String>,
         type_name: &'static str,
-        uploaded: Option<Box<Node>>,
-    },
-    /// A file in Studio's content folder, with what `cloud` would generate
-    /// for it, used outside Studio
-    ContentFile {
-        local: Box<Node>,
-        uploaded: Option<Box<Node>>,
     },
 }
 
@@ -55,17 +50,8 @@ pub fn create_node(source: &NodeSource, config: &config::Codegen) -> Node {
             AssetRef::Local(instance) => Node::Instance {
                 path: instance_path(&instance.path),
                 type_name: instance.type_name,
-                uploaded: instance
-                    .asset_id
-                    .map(|id| Box::new(id_node(&AssetRef::Cloud(id)))),
             },
-            AssetRef::Content(file) => Node::ContentFile {
-                local: Box::new(id_node(value)),
-                uploaded: file
-                    .asset_id
-                    .map(|id| Box::new(id_node(&AssetRef::Cloud(id)))),
-            },
-            AssetRef::Cloud(_) => id_node(value),
+            AssetRef::Content(_) | AssetRef::Cloud(_) => id_node(value),
         };
 
         match config.style {
@@ -200,11 +186,41 @@ fn has_instance(node: &Node) -> bool {
     }
 }
 
-fn uses_is_studio(node: &Node) -> bool {
+/// The names of the folders of instances directly under the module that can
+/// be a local of the generated code.
+fn folder_locals(node: &Node, name: &str) -> BTreeSet<String> {
+    let mut folders = BTreeSet::new();
+    let mut direct = BTreeSet::new();
+    collect_folders(node, &mut folders, &mut direct);
+    folders
+        .into_iter()
+        .filter(|folder| {
+            is_valid_identifier(folder)
+                && !is_luau_keyword(folder)
+                && !matches!(folder.as_str(), "script" | "game" | "Content")
+                && folder != name
+                && !direct.contains(folder)
+        })
+        .collect()
+}
+
+fn collect_folders(node: &Node, folders: &mut BTreeSet<String>, direct: &mut BTreeSet<String>) {
     match node {
-        Node::Table(map) => map.values().any(uses_is_studio),
-        Node::Instance { uploaded, .. } | Node::ContentFile { uploaded, .. } => uploaded.is_some(),
-        _ => false,
+        Node::Table(map) => {
+            for child in map.values() {
+                collect_folders(child, folders, direct);
+            }
+        }
+        Node::Instance { path, .. } => match path.as_slice() {
+            [only] => {
+                direct.insert(only.clone());
+            }
+            [first, ..] => {
+                folders.insert(first.clone());
+            }
+            [] => {}
+        },
+        _ => {}
     }
 }
 
@@ -238,31 +254,29 @@ fn generate_ts_node(node: &Node, indent: usize) -> String {
         Node::String(_) => "string".to_string(),
         Node::Content(_) => "Content".to_string(),
         Node::Number(_) => "number".to_string(),
-        Node::ContentFile { local, .. } => generate_ts_node(local, indent),
-        Node::Instance {
-            type_name,
-            uploaded,
-            ..
-        } => match uploaded {
-            Some(uploaded) => format!("{type_name} | {}", generate_ts_node(uploaded, indent)),
-            None => type_name.to_string(),
-        },
+        Node::Instance { type_name, .. } => type_name.to_string(),
     }
 }
 
 fn generate_luau(name: &str, node: &Node) -> String {
-    let body = generate_luau_node(node, 0);
-    let is_studio = if uses_is_studio(node) {
-        "local is_studio = game:GetService(\"RunService\"):IsStudio()\n\n"
+    let locals = folder_locals(node, name);
+    let body = generate_luau_node(node, 0, &locals);
+    let folders: String = locals
+        .iter()
+        .map(|folder| format!("local {folder} = script.{folder}\n"))
+        .collect::<Vec<_>>()
+        .join("");
+    let folders = if folders.is_empty() {
+        folders
     } else {
-        ""
+        format!("{folders}\n")
     };
     format!(
-        "{LUAU_HEADER}\n-- It is not intended for manual editing.\n{is_studio}local {name} = {body}\n\nreturn {name}"
+        "{LUAU_HEADER}\n-- It is not intended for manual editing.\n{folders}local {name} = {body}\n\nreturn {name}"
     )
 }
 
-fn generate_luau_node(node: &Node, indent: usize) -> String {
+fn generate_luau_node(node: &Node, indent: usize, locals: &BTreeSet<String>) -> String {
     match node {
         Node::Table(map) => {
             let mut result = String::from("{\n");
@@ -275,7 +289,7 @@ fn generate_luau_node(node: &Node, indent: usize) -> String {
                 };
                 result.push_str(&k);
                 result.push_str(" = ");
-                result.push_str(&generate_luau_node(v, indent + 1));
+                result.push_str(&generate_luau_node(v, indent + 1, locals));
                 result.push_str(",\n");
             }
             result.push_str(&"\t".repeat(indent));
@@ -285,36 +299,21 @@ fn generate_luau_node(node: &Node, indent: usize) -> String {
         Node::String(s) => format!("\"{s}\""),
         Node::Content(s) => format!("Content.fromUri(\"{s}\")"),
         Node::Number(n) => format!("{n}"),
-        Node::ContentFile { local, uploaded } => {
-            let local = generate_luau_node(local, indent);
-            match uploaded {
-                Some(uploaded) => format!(
-                    "if is_studio then {local} else {}",
-                    generate_luau_node(uploaded, indent)
-                ),
-                None => local,
-            }
-        }
-        Node::Instance {
-            path,
-            type_name,
-            uploaded,
-        } => {
-            let child = path.iter().fold("script".to_string(), |parent, name| {
+        Node::Instance { path, type_name } => {
+            let (root, names) = match path.as_slice() {
+                [first, rest @ ..] if !rest.is_empty() && locals.contains(first) => {
+                    (first.clone(), rest)
+                }
+                _ => ("script".to_string(), path.as_slice()),
+            };
+            let child = names.iter().fold(root, |parent, name| {
                 if is_valid_identifier(name) && !is_luau_keyword(name) {
                     format!("{parent}.{name}")
                 } else {
                     format!("{parent}[{}]", luau_string(name))
                 }
             });
-            let instance = format!("{child} :: {type_name}");
-            match uploaded {
-                Some(uploaded) => format!(
-                    "if is_studio then {instance} else {}",
-                    generate_luau_node(uploaded, indent)
-                ),
-                None => instance,
-            }
+            format!("{child} :: {type_name}")
         }
     }
 }
@@ -421,7 +420,6 @@ mod tests {
             AssetRef::Local(crate::asset::LocalInstance {
                 path: RelativePathBuf::from("watch/prime.rbxm"),
                 type_name: "KeyframeSequence",
-                asset_id: Some(5678),
             }),
         );
         source.insert(
@@ -429,7 +427,6 @@ mod tests {
             AssetRef::Local(crate::asset::LocalInstance {
                 path: RelativePathBuf::from("forms/hero.rbxm"),
                 type_name: "Model",
-                asset_id: None,
             }),
         );
         source.insert(
@@ -441,7 +438,6 @@ mod tests {
             AssetRef::Content(crate::asset::ContentFile {
                 file: RelativePathBuf::from("aa11.png"),
                 uri: ".asphalt-game-1234abcd/aa11.png".to_string(),
-                asset_id: Some(4321),
             }),
         );
         source.insert(
@@ -449,7 +445,6 @@ mod tests {
             AssetRef::Content(crate::asset::ContentFile {
                 file: RelativePathBuf::from("bb22.png"),
                 uri: ".asphalt-game-1234abcd/bb22.png".to_string(),
-                asset_id: None,
             }),
         );
 
@@ -470,7 +465,31 @@ mod tests {
     }
 
     #[test]
-    fn test_local_codegen_falls_back_to_content() {
+    fn test_local_codegen_has_no_id_fallback() {
+        for content in [false, true] {
+            let node = make_local_node_with(&config::Codegen {
+                style: config::CodegenStyle::Nested,
+                strip_extensions: true,
+                content,
+                ..Default::default()
+            });
+            let luau = generate_code(Language::Luau, "assets", &node, true).unwrap();
+            assert!(!luau.contains("is_studio"));
+            assert!(!luau.contains("RunService"));
+            assert!(luau.contains("prime = watch.prime :: KeyframeSequence,"));
+            let typescript = generate_code(Language::TypeScript, "assets", &node, false).unwrap();
+            assert!(typescript.contains("prime: KeyframeSequence\n"));
+        }
+    }
+
+    #[test]
+    fn test_local_codegen_of_content_files_is_the_content_path_only() {
+        let luau = generate_code(Language::Luau, "assets", &make_local_node(), true).unwrap();
+        assert!(!luau.contains("is_studio"));
+        assert!(!luau.contains("rbxassetid://5678"));
+        assert!(!luau.contains("rbxassetid://4321"));
+        assert!(luau.contains("icon = \"rbxasset://.asphalt-game-1234abcd/aa11.png\","));
+
         let node = make_local_node_with(&config::Codegen {
             style: config::CodegenStyle::Nested,
             strip_extensions: true,
@@ -478,52 +497,87 @@ mod tests {
             ..Default::default()
         });
         let luau = generate_code(Language::Luau, "assets", &node, true).unwrap();
-        assert!(luau.contains(
-            "prime = if is_studio then script.watch.prime :: KeyframeSequence else Content.fromUri(\"rbxassetid://5678\"),"
-        ));
-        let typescript = generate_code(Language::TypeScript, "assets", &node, false).unwrap();
-        assert!(typescript.contains("prime: KeyframeSequence | Content"));
-        assert!(luau.contains(
-            "icon = if is_studio then Content.fromUri(\"rbxasset://.asphalt-game-1234abcd/aa11.png\") else Content.fromUri(\"rbxassetid://4321\"),"
-        ));
         assert!(
-            luau.contains("new = Content.fromUri(\"rbxasset://.asphalt-game-1234abcd/bb22.png\"),")
+            luau.contains(
+                "icon = Content.fromUri(\"rbxasset://.asphalt-game-1234abcd/aa11.png\"),"
+            )
         );
-        assert!(typescript.contains("icon: Content"));
-    }
-
-    #[test]
-    fn test_content_file_without_an_id_needs_no_studio_check() {
-        let mut source = NodeSource::new();
-        source.insert(
-            RelativePathBuf::from("new.png"),
-            AssetRef::Content(crate::asset::ContentFile {
-                file: RelativePathBuf::from("bb22.png"),
-                uri: ".asphalt-game-1234abcd/bb22.png".to_string(),
-                asset_id: None,
-            }),
-        );
-        let node = create_node(&source, &config::Codegen::default());
-        let luau = generate_code(Language::Luau, "assets", &node, false).unwrap();
         assert!(!luau.contains("is_studio"));
-        assert!(luau.contains("rbxasset://.asphalt-game-1234abcd/bb22.png"));
+    }
+
+    fn instance_node(paths: &[&str]) -> Node {
+        let mut source = NodeSource::new();
+        for path in paths {
+            source.insert(
+                RelativePathBuf::from(*path),
+                AssetRef::Local(crate::asset::LocalInstance {
+                    path: RelativePathBuf::from(*path).with_extension("rbxm"),
+                    type_name: "Model",
+                }),
+            );
+        }
+        create_node(
+            &source,
+            &config::Codegen {
+                style: config::CodegenStyle::Nested,
+                strip_extensions: true,
+                ..Default::default()
+            },
+        )
     }
 
     #[test]
-    fn test_luau_local_codegen_without_ids_needs_no_studio_check() {
-        let mut source = NodeSource::new();
-        source.insert(
-            RelativePathBuf::from("forms/hero.rbxmx"),
-            AssetRef::Local(crate::asset::LocalInstance {
-                path: RelativePathBuf::from("forms/hero.rbxm"),
-                type_name: "Model",
-                asset_id: None,
-            }),
-        );
-        let node = create_node(&source, &config::Codegen::default());
+    fn test_luau_local_codegen_declares_each_folder_once_and_uses_it() {
+        let node = instance_node(&[
+            "animations/a/one.rbxm",
+            "animations/b/two.rbxm",
+            "models/hero.rbxm",
+        ]);
         let luau = generate_code(Language::Luau, "assets", &node, true).unwrap();
-        assert!(!luau.contains("is_studio"));
-        assert!(luau.contains("script.forms.hero :: Model,"));
+        assert_eq!(
+            luau.matches("local animations = script.animations\n")
+                .count(),
+            1
+        );
+        assert_eq!(luau.matches("local models = script.models\n").count(), 1);
+        assert!(luau.contains("one = animations.a.one :: Model,"));
+        assert!(luau.contains("two = animations.b.two :: Model,"));
+        assert!(luau.contains("hero = models.hero :: Model,"));
+        assert!(!luau.contains("= script.animations."));
+    }
+
+    #[test]
+    fn test_luau_local_codegen_keeps_brackets_below_the_folder_local() {
+        let node = instance_node(&["animations/my-anims/end.rbxm"]);
+        let luau = generate_code(Language::Luau, "assets", &node, true).unwrap();
+        assert!(luau.contains("animations[\"my-anims\"][\"end\"] :: Model,"));
+    }
+
+    #[test]
+    fn test_luau_local_codegen_falls_back_to_script_for_unusable_folder_names() {
+        let node = instance_node(&[
+            "end/a.rbxm",
+            "assets/b.rbxm",
+            "my-folder/c.rbxm",
+            "script/d.rbxm",
+            "fine/e.rbxm",
+        ]);
+        let luau = generate_code(Language::Luau, "assets", &node, true).unwrap();
+        assert!(luau.contains("a = script[\"end\"].a :: Model,"));
+        assert!(luau.contains("b = script.assets.b :: Model,"));
+        assert!(luau.contains("c = script[\"my-folder\"].c :: Model,"));
+        assert!(luau.contains("d = script.script.d :: Model,"));
+        assert!(luau.contains("local fine = script.fine\n"));
+        assert!(luau.contains("e = fine.e :: Model,"));
+        assert_eq!(luau.matches("\nlocal ").count(), 2);
+    }
+
+    #[test]
+    fn test_luau_local_codegen_of_a_top_level_instance_reads_script() {
+        let node = instance_node(&["hero.rbxm"]);
+        let luau = generate_code(Language::Luau, "assets", &node, true).unwrap();
+        assert!(luau.contains("hero = script.hero :: Model,"));
+        assert_eq!(luau.matches("\nlocal ").count(), 1);
     }
 
     #[test]
@@ -539,7 +593,6 @@ mod tests {
             AssetRef::Local(crate::asset::LocalInstance {
                 path: RelativePathBuf::from("my-anims/end.rbxm"),
                 type_name: "KeyframeSequence",
-                asset_id: None,
             }),
         );
         let node = create_node(&source, &config::Codegen::default());
