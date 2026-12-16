@@ -97,7 +97,7 @@ pub struct Input {
     #[schemars(with = "Option<String>")]
     pub fbx_animations: Option<Glob>,
 
-    /// The directory that `asphalt sync local` writes this input's animations and models to, as .rbxm files. Defaults to a folder named `<input name>_local` in `output_path`. Asphalt lists the files it writes there in `.asphalt-local.json`, and deletes only those that no longer match an input file. It can't overlap any input's `path`, another input's `local_path`, or hold an `output_path`
+    /// The directory that `asphalt sync local` writes this input's animations and models to, as .rbxm files. Defaults to a folder named `<input name>_local` in `output_path`. Asphalt lists the files it writes there in `.asphalt-local`, and deletes only those that no longer match an input file. It can't overlap any input's `path`, another input's `local_path`, or hold an `output_path`
     pub local_path: Option<PathBuf>,
 
     /// A map of paths relative to the input path to existing assets on Roblox

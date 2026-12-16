@@ -910,7 +910,7 @@ fn local_refuses_a_folder_of_models_it_did_not_write() {
         .args(["sync", "local"])
         .assert()
         .failure()
-        .stderr(contains("no .asphalt-local.json"));
+        .stderr(contains("no .asphalt-local"));
 
     handmade.assert("not asphalt's");
     project

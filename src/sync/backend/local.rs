@@ -16,8 +16,9 @@ use std::{
 use walkdir::WalkDir;
 
 /// Lists the files Asphalt wrote to a local folder, which are the only ones
-/// it overwrites or deletes there.
-pub const MANIFEST_NAME: &str = ".asphalt-local.json";
+/// it overwrites or deletes there. It has no extension, so Rojo doesn't sync
+/// it into the game.
+pub const MANIFEST_NAME: &str = ".asphalt-local";
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Manifest {
