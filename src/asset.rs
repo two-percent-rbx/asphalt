@@ -2,11 +2,12 @@ use crate::{
     config::WebAsset,
     hash::Hash,
     lockfile::LockfileEntry,
-    util::{alpha_bleed::alpha_bleed, fbx_animation::fbx_to_keyframe_sequence, svg::svg_to_png},
+    util::{alpha_bleed::alpha_bleed, svg::svg_to_png},
 };
 use anyhow::Context;
 use bytes::Bytes;
 use image::DynamicImage;
+use keyframe_fbx::fbx_to_keyframe_sequence;
 use relative_path::RelativePathBuf;
 use resvg::usvg::fontdb::{self};
 use serde::Serialize;

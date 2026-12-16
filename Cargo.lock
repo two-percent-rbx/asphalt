@@ -156,17 +156,16 @@ dependencies = [
  "clap-verbosity-flag",
  "dotenvy",
  "env_logger",
- "flate2",
  "fs-err",
  "globset",
  "image",
  "indicatif",
  "indicatif-log-bridge",
  "insta",
+ "keyframe-fbx",
  "log",
  "predicates",
  "rbx_binary",
- "rbx_dom_weak",
  "rbx_xml",
  "relative-path",
  "reqwest",
@@ -1525,6 +1524,21 @@ dependencies = [
  "futures-util",
  "once_cell",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "keyframe-fbx"
+version = "0.1.0"
+source = "git+https://github.com/two-percent-rbx/keyframe-fbx?rev=5f6eb36fb88eb8d3500dbc002a0a8eb1a5e45d56#5f6eb36fb88eb8d3500dbc002a0a8eb1a5e45d56"
+dependencies = [
+ "anyhow",
+ "flate2",
+ "log",
+ "rbx_binary",
+ "rbx_dom_weak",
+ "rbx_reflection",
+ "rbx_reflection_database",
+ "rbx_xml",
 ]
 
 [[package]]
