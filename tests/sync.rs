@@ -790,3 +790,43 @@ fn local_path_cannot_overlap_the_input() {
         .failure()
         .stderr(contains("Bad local_path"));
 }
+
+#[test]
+fn local_watch_syncs_again_on_change() {
+    let project = Project::new();
+    project.write_config(local_config());
+    project.add_file_at("input/animations/prime.fbx", "fbx/prime.fbx");
+
+    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin!())
+        .args(["sync", "local", "--watch"])
+        .current_dir(project.dir.path())
+        .env("ASPHALT_TEST", "true")
+        .env_remove("ASPHALT_API_KEY")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let wait_for = |path: &str, should_exist: bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while project.dir.child(path).exists() != should_exist {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Timed out waiting for {path}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    };
+
+    // The watcher starts before the first sync, so it sees every change after it.
+    wait_for("output/assets_local/animations/prime.rbxm", true);
+
+    project.add_file_at("input/animations/second.fbx", "fbx/prime.fbx");
+    wait_for("output/assets_local/animations/second.rbxm", true);
+
+    fs::remove_file(project.dir.child("input/animations/prime.fbx").path()).unwrap();
+    wait_for("output/assets_local/animations/prime.rbxm", false);
+
+    child.kill().unwrap();
+    child.wait().unwrap();
+}

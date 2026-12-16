@@ -22,6 +22,7 @@ mod backend;
 mod codegen;
 mod collect;
 mod walk;
+mod watch;
 
 enum TargetBackend {
     Cloud(backend::Cloud),
@@ -70,6 +71,13 @@ enum EventState {
 }
 
 pub async fn sync(args: SyncArgs, mp: MultiProgress) -> anyhow::Result<()> {
+    if let SyncTarget::Local { watch: true } = args.target() {
+        return watch::watch(args, mp).await;
+    }
+    sync_once(args, mp).await
+}
+
+async fn sync_once(args: SyncArgs, mp: MultiProgress) -> anyhow::Result<()> {
     let config = Config::read_from(args.project.clone()).await?;
     let target = args.target();
 
