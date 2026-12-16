@@ -158,6 +158,15 @@ fn registered_client() -> Option<PathBuf> {
     None
 }
 
+/// Where Studio's executable sits, given the folder its `content` folder is in.
+fn studio_in(install: &Path) -> PathBuf {
+    if cfg!(target_os = "macos") {
+        install.join("../MacOS/RobloxStudio")
+    } else {
+        install.join("RobloxStudioBeta.exe")
+    }
+}
+
 fn select_content_path(
     client_exe: Option<PathBuf>,
     find_install: impl FnOnce() -> anyhow::Result<PathBuf>,
@@ -176,13 +185,9 @@ fn select_content_path(
     }
 
     let content = find_install()?;
-    let has_studio = content.parent().is_some_and(|install| {
-        if cfg!(target_os = "macos") {
-            install.join("../MacOS/RobloxStudio").exists()
-        } else {
-            install.join("RobloxStudioBeta.exe").exists()
-        }
-    });
+    let has_studio = content
+        .parent()
+        .is_some_and(|install| studio_in(install).exists());
     if !has_studio {
         bail!(
             "{} has no Studio beside it, so it's not an installed one",
@@ -215,18 +220,20 @@ fn folder_name(project_dir: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{folder_name, select_content_path};
+    use super::{folder_name, select_content_path, studio_in};
     use anyhow::bail;
     use std::{fs, path::Path};
 
     fn install(root: &Path, name: &str, has_content: bool, has_studio: bool) -> std::path::PathBuf {
-        let dir = root.join(name);
+        let dir = root.join(name).join("Resources");
         fs::create_dir_all(&dir).unwrap();
         if has_content {
             fs::create_dir_all(dir.join("content")).unwrap();
         }
         if has_studio {
-            fs::write(dir.join("RobloxStudioBeta.exe"), "").unwrap();
+            let studio = studio_in(&dir);
+            fs::create_dir_all(studio.parent().unwrap()).unwrap();
+            fs::write(studio, "").unwrap();
         }
         dir
     }
