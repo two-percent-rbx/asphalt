@@ -2325,7 +2325,6 @@ dependencies = [
 [[package]]
 name = "rbx-fbx"
 version = "0.1.0"
-source = "git+https://github.com/two-percent-rbx/rbx-fbx?rev=9b9457f458742c18fc84170b97da25503b3ae1c7#9b9457f458742c18fc84170b97da25503b3ae1c7"
 dependencies = [
  "anyhow",
  "flate2",

@@ -24,8 +24,8 @@ indicatif = "0.18.4"
 indicatif-log-bridge = "0.2.3"
 log = "0.4.29"
 notify-debouncer-mini = "0.8.0"
-# A git dependency until rbx-fbx is published; then it moves to a crates.io version.
-rbx-fbx = { git = "https://github.com/two-percent-rbx/rbx-fbx", rev = "9b9457f458742c18fc84170b97da25503b3ae1c7", default-features = false }
+# The unmerged models branch of rbx-fbx, from a local checkout, until it merges and this is a git rev again.
+rbx-fbx = { path = "../../rbx-fbx-worktrees/models", default-features = false }
 rbx_binary = { version = "3.0.0", features = ["serde"] }
 rbx_xml = "3.0.0"
 relative-path = { version = "2.0.1", features = ["serde"] }
