@@ -388,7 +388,10 @@ pub async fn clean(
     }
 
     for (target, path) in deletions {
-        info!("Deleting stale instance: {}", target.display());
+        info!(
+            "Deleting stale instance: {}",
+            path.to_logical_path(folder).display()
+        );
         fs::remove_file(&target).await?;
         remove_empty_parents(&canonical_folder, folder, path).await?;
     }
