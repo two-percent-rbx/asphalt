@@ -65,7 +65,7 @@ There are three targets you can use to sync assets:
 
 -   `debug`: Syncs assets to an `.asphalt-debug` folder in the current directory. You can use this option see how Asphalt will process your files.
 
--   `local`: Tests every asset in Studio before you upload it, without uploading anything or needing an API key. It writes your animations and models as `.rbxm` files for Rojo to sync into your game, and copies your images, sounds, videos and meshes into Studio's content folder. See [Local sync](#local-sync).
+-   `local`: Tests every asset in Studio before you upload it, without uploading anything or needing an API key. It writes your animations and models as `.rbxm` files in a folder module for Rojo to sync into your game, and copies your images, sounds, videos and meshes into Studio's content folder. See [Local sync](#local-sync).
 
 ```bash
 asphalt sync # Equivalent to cloud
@@ -148,15 +148,13 @@ output_path = "src/shared"
 -	`output_path`: string
 	-	The directory path to output the generated code.
 -	`output_basename`: string
-	-	The filename of the generated files. Defaults to the input's name.
+	-	The filename of the generated files. Defaults to the input's name. `asphalt sync local` writes a folder module of this name instead. See [Local sync](#local-sync).
 -	`web`: map<string, [WebAsset](#webasset)>
 	-	A map of paths relative to the input path to existing assets on Roblox.
 - 	`bleed`: boolean (optional)
 	- 	Whether to alpha bleed images. Defaults to `true`. Keep in mind that changing this setting won't invalidate your lockfile or reupload your images.
 -	`fbx_animations`: glob (optional)
 	-	A glob pattern, matched like `path`, for the FBX files in this input that are animations. Asphalt converts each into a KeyframeSequence and uploads it as an animation. See [FBX animations](#fbx-animations). Other FBX files upload as models.
--	`local_path`: string (optional)
-	-	The directory, relative to the project, that `asphalt sync local` writes this input's animations and models to. Defaults to `<output_path>/<input name>_local`. It can't overlap any input's `path`, another input's `local_path`, or hold an `output_path`. See [Local sync](#local-sync).
 
 #### WebAsset
 
@@ -208,13 +206,26 @@ The lockfile keys an FBX animation by the KeyframeSequence it converts to, not b
 
 `asphalt sync local` lets a game use all its assets in Studio before they're uploaded. It needs no API key, uploads nothing and doesn't change `asphalt.lock.toml`.
 
-Every asset that can be an instance is processed as `cloud` would process it, then written as a binary `.rbxm` to the input's local folder, in folders that mirror the input's paths. These are animations (`.rbxm` and `.rbxmx` KeyframeSequences and CurveAnimations, and [FBX animations](#fbx-animations), converted) and Roblox models (`.rbxm` and `.rbxmx`). Each file is named `<stem>.rbxm`, and its one root instance is renamed to `<stem>`, so Rojo serves `assets/animations/run.fbx` as `animations/run` under the folder. A model must have exactly one root instance. A file is only written when its bytes change, so Rojo doesn't resend everything on each run.
+Every asset that can be an instance is processed as `cloud` would process it, then written as a binary `.rbxm` to the input's folder module, in folders that mirror the input's paths. These are animations (`.rbxm` and `.rbxmx` KeyframeSequences and CurveAnimations, and [FBX animations](#fbx-animations), converted) and Roblox models (`.rbxm` and `.rbxmx`). Each file is named `<stem>.rbxm`, and its one root instance is renamed to `<stem>`, so Rojo serves `assets/animations/run.fbx` as `animations/run`. A model must have exactly one root instance. A file is only written when its bytes change, so Rojo doesn't resend everything on each run.
 
-Asphalt lists the files it writes in the folder's `.asphalt-local`, a JSON file with no extension, so Rojo doesn't sync it into the game. Each file is listed before it's written, so the files of a sync that stops part way, on an error or Ctrl+C, are still Asphalt's. A listed file whose input file is gone is deleted, along with the folders that leaves empty. Files it didn't write are never deleted or overwritten: it refuses to replace one that's in the way, and refuses a folder that holds `.rbxm` files but no `.asphalt-local`, so point `local_path` at a new or empty folder. Nothing outside the folder is written or deleted: a `.asphalt-local` that lists anything but plain `/`-separated paths to `.rbxm` files inside the folder is refused whole, as a corrupt one is, and Asphalt won't write through a symbolic link or junction in the folder, or write or delete a file whose real path is outside it.
+The folder module is `<output_path>/<output_basename>/`: the generated code is its `init.luau` (and `index.d.ts` with `codegen.typescript`), and the instances are its children. For an input named `assets` with `output_path = "src/shared"`:
 
-The folder can't be the project directory, hold any input's `output_path`, overlap any input's `path` (so `cloud` never uploads what `local` writes), or overlap another input's `local_path`. Paths are compared ignoring case.
+```
+src/shared/assets/init.luau
+src/shared/assets/animations/run.rbxm
+src/shared/assets/models/hero.rbxm
+src/shared/assets/.asphalt-local
+```
 
-The generated code finds those instances from the generated module, under the same keys as `cloud`, typed as `KeyframeSequence`, `CurveAnimation`, `Model`, `Folder` or `Instance` by the root's class. Assets that can't be instances (sounds, images, videos, meshes) are processed as `cloud` processes them (SVGs become PNGs, and alpha bleeding applies), then copied into the project's own folder in Studio's content folder, named `.asphalt-<project>-<hash of its path>`. Each file is named by its hash, so a changed file is a new file and one that hasn't changed isn't written again. Studio loads them as `rbxasset://` paths. The folder has the same `.asphalt-local` manifest, with the same rules, as an instance folder: Asphalt deletes only the files it listed that no input file wrote this run, refuses a folder that holds files but no manifest, and won't write or delete through a link or outside the folder.
+Rojo turns that into one ModuleScript `assets` with `animations/run` and `models/hero` under it, and `require("./assets")` from a sibling reads it as before. `cloud` still writes a single file, `<output_basename>.luau`, so the two layouts can't both exist, as Rojo would see two instances named `assets`: `local` deletes a `<output_basename>.luau` and `<output_basename>.d.ts` that Asphalt generated, and `cloud` deletes the folder module as far as Asphalt wrote it, which is the files in `.asphalt-local`, the manifest, `init.luau` and `index.d.ts`, then the folders that leaves empty. Asphalt knows its generated files by their first line. A file it didn't write is never deleted or overwritten: it's left in place with a warning, and so is a folder module that still holds one.
+
+Asphalt lists the instance files it writes in the folder's `.asphalt-local`, a JSON file with no extension, so Rojo doesn't sync it into the game. Each file is listed before it's written, so the files of a sync that stops part way, on an error or Ctrl+C, are still Asphalt's. A listed file whose input file is gone is deleted, along with the folders that leaves empty. Files it didn't write are never deleted or overwritten: it refuses to replace one that's in the way (an `init.luau` that isn't generated code too), and refuses a folder that holds `.rbxm` files but no `.asphalt-local`, so choose another `output_basename` if one is taken. `output_basename` can't be `init`, as the folder `init` isn't the module of its `output_path`. Asphalt deletes a stale `<output_basename>.luau` it generated as soon as it has claimed the folder, so Rojo never sees both when a sync stops early. Nothing outside the folder is written or deleted: a `.asphalt-local` that lists anything but plain `/`-separated paths to `.rbxm` files inside the folder is refused whole, as a corrupt one is, and Asphalt won't write or delete through a symbolic link or junction in the folder, or write or delete a file whose real path is outside it.
+
+The folder can't be the project directory, hold any input's `output_path`, overlap any input's `path` (so `cloud` never uploads what `local` writes), or overlap another input's folder, so no two inputs can share an `output_path` and `output_basename`. Paths are compared ignoring case.
+
+The generated code reads those instances off `script`, typed `KeyframeSequence`, `CurveAnimation`, `Model`, `Folder` or `Instance` by the root's class, under the same keys as `cloud`. A name that isn't a Luau identifier is indexed with brackets: `script.animations["run-fast"]`. The instances are children of the module, so they're there when it loads. A name that is also a member of an Instance, like `Name` or `Parent`, reads that member and not the child. Assets that can't be instances (sounds, images, videos, meshes) are processed as `cloud` processes them (SVGs become PNGs, and alpha bleeding applies), then copied into the project's own folder in Studio's content folder, named `.asphalt-<project>-<hash of its path>`. Each file is named by its hash, so a changed file is a new file and one that hasn't changed isn't written again. Studio loads them as `rbxasset://` paths. The folder has the same `.asphalt-local` manifest, with the same rules, as an instance folder: Asphalt deletes only the files it listed that no input file wrote this run, refuses a folder that holds files but no manifest, and won't write or delete through a link or outside the folder.
+
+With `codegen.typescript`, the definitions are `index.d.ts` in the folder module, the file `init.luau` pairs with, rather than `<output_basename>.d.ts`.
 
 Studio has to be installed, as Asphalt finds its content folder from the install: on Windows the `content` folder beside the Studio the launcher registered (`clientExe` under `HKCU\Software\Roblox Corporation\Environments\roblox-studio`), and if that has none, there's no fallback. Without a registered Studio it's the folder `roblox_install` finds, which must have Studio beside it. It logs which folder it uses. A Studio update installs into a new version folder, so the content files are gone from the new one until `sync local` runs again, and `--watch` doesn't notice the update. Set `ASPHALT_CONTENT_PATH` to the content folder to use another one, as tests do. If the folder can't be found, `local` warns, still writes the instances, and keeps those assets' ids from the lockfile as before. One that hasn't been uploaded is then left out of the generated code, with a warning.
 
@@ -231,24 +242,18 @@ strip_extensions = true
 path = "assets/**/*"
 output_path = "src/shared/assets"
 fbx_animations = "assets/animations/**/*.fbx"
-# local_path = "src/shared/assets/assets_local" # the default
 ```
 
 ```luau
--- src/shared/assets/assets.luau, generated by `asphalt sync local`
+-- src/shared/assets/assets/init.luau, generated by `asphalt sync local`
 local is_studio = game:GetService("RunService"):IsStudio()
-
-local function find(path: { string }): Instance
-	local instance: Instance = (script.Parent :: Instance):WaitForChild("assets_local")
-	-- WaitForChild down `path`
-end
 
 local assets = {
 	animations = {
 		-- uploaded: an id outside Studio
-		run = if is_studio then find({ "animations", "run" }) :: KeyframeSequence else "rbxassetid://987654321",
+		run = if is_studio then script.animations.run :: KeyframeSequence else "rbxassetid://987654321",
 		-- not uploaded yet
-		walk = find({ "animations", "walk" }) :: KeyframeSequence,
+		walk = script.animations.walk :: KeyframeSequence,
 	},
 	sounds = {
 		-- uploaded: an id outside Studio
@@ -259,7 +264,7 @@ local assets = {
 }
 ```
 
-The module finds the folder by the path from the module's directory to `local_path`, and an `init` module stands for its directory, so the Rojo project must map the two the same way as the file system. With the default `local_path` the folder sits beside the generated code, so a project that maps `output_path` gets it for free. The folder is looked for when an instance is found, not when the module loads. Run `cloud` again before publishing: it uploads what's new and writes ids in place of the instances.
+Run `cloud` again before publishing: it uploads what's new and writes ids in place of the instances.
 
 `asphalt sync local --watch` syncs again whenever a file an input matches, `asphalt.toml` or `asphalt.lock.toml` changes, so a dev script can start it once in the background, and ids from a `cloud` sync show up. It watches each input's folder, and the project directory without its subfolders, so folders like `node_modules` aren't watched. An input folder made after the watch starts is picked up when it's created at the project's top level; restart the watch for one made deeper.
 

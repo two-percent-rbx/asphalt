@@ -6,17 +6,9 @@ expression: code
 -- It is not intended for manual editing.
 local is_studio = game:GetService("RunService"):IsStudio()
 
-local function find(path: { string }): Instance
-	local instance: Instance = (script.Parent :: Instance):WaitForChild("assets_local")
-	for _, name in path do
-		instance = instance:WaitForChild(name)
-	end
-	return instance
-end
-
 local assets = {
 	forms = {
-		hero = find({ "forms", "hero" }) :: Model,
+		hero = script.forms.hero :: Model,
 	},
 	images = {
 		icon = if is_studio then "rbxasset://.asphalt-game-1234abcd/aa11.png" else "rbxassetid://4321",
@@ -26,7 +18,7 @@ local assets = {
 		hit = "rbxassetid://1234",
 	},
 	watch = {
-		prime = if is_studio then find({ "watch", "prime" }) :: KeyframeSequence else "rbxassetid://5678",
+		prime = if is_studio then script.watch.prime :: KeyframeSequence else "rbxassetid://5678",
 	},
 }
 
