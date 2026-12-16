@@ -73,6 +73,12 @@ impl Local {
         let mut folders = HashMap::new();
         for input in &inputs {
             let path = config.project_dir.join(&input.folder);
+            let input_config = &config.inputs[input.name];
+            let output_dir = config.project_dir.join(&input_config.output_path);
+            let base_name = input_config.output_basename(input.name);
+            check_no_links(&output_dir, RelativePath::new(base_name))
+                .await
+                .with_context(|| format!("Can't use the folder module of input {}", input.name))?;
             info!(
                 "Input {} writes its module to: {}",
                 input.name,
@@ -82,6 +88,23 @@ impl Local {
                 .await
                 .with_context(|| format!("Can't use the folder module of input {}", input.name))?;
             let canonical_path = fs::canonicalize(&path).await?;
+
+            // Rojo would see a file and a folder module of one name as two
+            // instances, so the file goes as soon as the folder exists.
+            for (ext, header) in [
+                ("luau", crate::sync::codegen::LUAU_HEADER),
+                ("d.ts", crate::sync::codegen::TYPESCRIPT_HEADER),
+            ] {
+                if let Some(left) =
+                    remove_generated(&output_dir, &format!("{base_name}.{ext}"), header).await?
+                {
+                    warn!(
+                        "{} wasn't written by Asphalt, so it's left in place, and Rojo will see it as well as the folder module {base_name}",
+                        left.display()
+                    );
+                }
+            }
+
             folders.insert(
                 input.name.to_string(),
                 LocalFolder {
@@ -211,6 +234,15 @@ fn check_local_paths(inputs: &[InputPaths]) -> anyhow::Result<()> {
         let folder = folded(&input.folder).with_context(context)?;
         if folder.as_str().is_empty() {
             bail!("{}: it can't be the project directory", context());
+        }
+        if folder
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("init"))
+        {
+            bail!(
+                "{}: the output_basename can't be init, as a folder named init isn't the module of its output_path",
+                context()
+            );
         }
 
         for other in inputs {
@@ -709,6 +741,8 @@ mod tests {
         assert!(check("Assets/local").is_err());
         assert!(check("../elsewhere").is_err());
         assert!(check("src/../../elsewhere").is_err());
+        assert!(check("src/shared/init").is_err());
+        assert!(check("src/shared/INIT").is_err());
     }
 
     #[test]

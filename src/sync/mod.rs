@@ -202,26 +202,7 @@ async fn sync_once(args: SyncArgs, mp: MultiProgress) -> anyhow::Result<()> {
             }
         }
 
-        // Rojo would see a file and a folder module of one name as two instances
-        if is_local {
-            for (ext, header) in [
-                ("luau", codegen::LUAU_HEADER),
-                ("d.ts", codegen::TYPESCRIPT_HEADER),
-            ] {
-                if let Some(left) = backend::local::remove_generated(
-                    &output_path,
-                    &format!("{base_name}.{ext}"),
-                    header,
-                )
-                .await?
-                {
-                    warn!(
-                        "{} wasn't written by Asphalt, so it's left in place, and Rojo will see it as well as the folder module {base_name}",
-                        left.display()
-                    );
-                }
-            }
-        } else {
+        if !is_local {
             backend::local::remove_folder_module(&output_path, base_name).await?;
         }
     }
