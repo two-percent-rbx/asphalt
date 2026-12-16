@@ -12,10 +12,6 @@ use std::path::Path;
 
 use anyhow::{Context, bail};
 
-#[allow(dead_code)]
-#[path = "../src/util/fbx_animation/mod.rs"]
-mod fbx_animation;
-
 fn main() -> anyhow::Result<()> {
     env_logger::Builder::new()
         .filter_level(log::LevelFilter::Warn)
@@ -32,7 +28,7 @@ fn main() -> anyhow::Result<()> {
         .and_then(|stem| stem.to_str())
         .context("Input has no file name")?;
     let data = std::fs::read(input).with_context(|| format!("Failed to read {input}"))?;
-    let rbxm = fbx_animation::fbx_to_keyframe_sequence(&data, name)
+    let rbxm = keyframe_fbx::fbx_to_keyframe_sequence(&data, name)
         .with_context(|| format!("Failed to convert {input}"))?;
 
     let bytes = if output.ends_with(".rbxmx") {
