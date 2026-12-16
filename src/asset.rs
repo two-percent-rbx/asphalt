@@ -131,6 +131,14 @@ impl Asset {
 
         Ok(())
     }
+
+    /// Whether the asset can be written as an instance file, rather than only referenced by id.
+    pub fn is_instance(&self) -> bool {
+        matches!(
+            self.ty,
+            AssetType::Animation | AssetType::Model(ModelType::Roblox)
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -245,6 +253,16 @@ pub enum RobloxModelFormat {
 pub enum AssetRef {
     Cloud(u64),
     Studio(String),
+    Local(LocalInstance),
+}
+
+/// An instance file written by `sync local`.
+#[derive(Debug, Clone)]
+pub struct LocalInstance {
+    /// Relative to the input's local folder, ending in `.rbxm`
+    pub path: RelativePathBuf,
+    /// The Luau and TypeScript type of the file's root instance
+    pub type_name: &'static str,
 }
 
 impl fmt::Display for AssetRef {
@@ -252,6 +270,7 @@ impl fmt::Display for AssetRef {
         match self {
             AssetRef::Cloud(id) => write!(f, "rbxassetid://{id}"),
             AssetRef::Studio(name) => write!(f, "rbxasset://{name}"),
+            AssetRef::Local(instance) => write!(f, "{}", instance.path),
         }
     }
 }

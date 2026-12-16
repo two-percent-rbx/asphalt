@@ -11,6 +11,9 @@ pub use cloud::Cloud;
 mod debug;
 pub use debug::Debug;
 
+pub mod local;
+pub use local::Local;
+
 mod studio;
 pub use studio::Studio;
 

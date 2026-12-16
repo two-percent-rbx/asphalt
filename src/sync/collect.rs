@@ -189,7 +189,7 @@ impl Progress {
             let target_msg = match self.target {
                 SyncTarget::Cloud { dry_run: true } => "checked",
                 SyncTarget::Cloud { dry_run: false } => "uploaded",
-                SyncTarget::Studio | SyncTarget::Debug => "written",
+                SyncTarget::Studio | SyncTarget::Debug | SyncTarget::Local { .. } => "written",
             };
             parts.push(format!("{} {}", self.new, target_msg));
         }

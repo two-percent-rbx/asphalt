@@ -45,6 +45,13 @@ pub enum SyncTarget {
     Studio,
     /// Write assets to the .asphalt-debug folder.
     Debug,
+    /// Write animations and models as .rbxm files beside the generated code,
+    /// without uploading anything.
+    Local {
+        /// Sync again whenever an input or asphalt.toml changes.
+        #[arg(long)]
+        watch: bool,
+    },
 }
 
 impl SyncTarget {

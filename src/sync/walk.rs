@@ -144,7 +144,10 @@ async fn process_entry(
         .existing_lockfile
         .get(&state.input_name, &asset.hash);
 
-    {
+    // Each local file is named after its own path, so duplicates are written too.
+    let is_local = matches!(state.params.target, SyncTarget::Local { .. });
+
+    if !is_local {
         let mut seen_hashes = state.seen_hashes.lock().await;
 
         match seen_hashes.entry(asset.hash) {
@@ -172,10 +175,14 @@ async fn process_entry(
         }
     }
 
-    let always_target = matches!(state.params.target, SyncTarget::Studio | SyncTarget::Debug);
+    let always_target = matches!(
+        state.params.target,
+        SyncTarget::Studio | SyncTarget::Debug | SyncTarget::Local { .. }
+    );
     let is_new = always_target || lockfile_entry.is_none();
 
-    if is_new {
+    // Local sync writes only instances, which processing doesn't change.
+    if is_new && !is_local {
         let font_db = state.params.font_db.clone();
         let bleed = state.bleed;
 
@@ -189,7 +196,11 @@ async fn process_entry(
     }
 
     let asset_ref = match state.params.backend {
-        Some(ref backend) => backend.sync(&asset, lockfile_entry).await?,
+        Some(ref backend) => {
+            backend
+                .sync(&state.input_name, &asset, lockfile_entry)
+                .await?
+        }
         None => lockfile_entry.map(Into::into),
     };
 
