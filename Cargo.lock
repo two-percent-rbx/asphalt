@@ -1529,6 +1529,7 @@ dependencies = [
 [[package]]
 name = "keyframe-fbx"
 version = "0.1.0"
+source = "git+https://github.com/two-percent-rbx/keyframe-fbx?rev=5f6eb36fb88eb8d3500dbc002a0a8eb1a5e45d56#5f6eb36fb88eb8d3500dbc002a0a8eb1a5e45d56"
 dependencies = [
  "anyhow",
  "flate2",

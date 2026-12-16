@@ -22,9 +22,8 @@ globset = { version = "0.4.18", features = ["serde1"] }
 image = "0.25.10"
 indicatif = "0.18.4"
 indicatif-log-bridge = "0.2.3"
-# A path dependency until keyframe-fbx is published; then it becomes a git or crates.io dependency.
-# Until then a keyframe-fbx checkout has to sit at this relative path.
-keyframe-fbx = { path = "../../keyframe-fbx", default-features = false }
+# A git dependency until keyframe-fbx is published; then it moves to a crates.io version.
+keyframe-fbx = { git = "https://github.com/two-percent-rbx/keyframe-fbx", rev = "5f6eb36fb88eb8d3500dbc002a0a8eb1a5e45d56", default-features = false }
 log = "0.4.29"
 rbx_binary = { version = "3.0.0", features = ["serde"] }
 rbx_xml = "3.0.0"
