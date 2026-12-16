@@ -59,19 +59,16 @@ brew install asphalt
 
 Syncs all of your assets defined in your inputs.
 
-There are four targets you can use to sync assets:
+There are three targets you can use to sync assets:
 
 -   `cloud`: Uploads your assets to Roblox. This will generate a `asphalt.lock.toml` file which you should commit to source control. This is the default target.
 
--   `studio`: Syncs assets locally to Roblox Studio. This is useful for testing assets in Studio before uploading them to Roblox.
-
 -   `debug`: Syncs assets to an `.asphalt-debug` folder in the current directory. You can use this option see how Asphalt will process your files.
 
--   `local`: Writes your animations and models as `.rbxm` files for Rojo to sync into your game, without uploading anything or needing an API key. See [Local sync](#local-sync).
+-   `local`: Writes your animations and models as `.rbxm` files for Rojo to sync into your game, without uploading anything or needing an API key. This is how you test assets in Studio before uploading them. See [Local sync](#local-sync).
 
 ```bash
 asphalt sync # Equivalent to cloud
-asphalt sync studio
 asphalt sync debug
 asphalt sync local
 asphalt sync local --watch

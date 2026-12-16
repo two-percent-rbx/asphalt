@@ -14,9 +14,6 @@ pub use debug::Debug;
 pub mod local;
 pub use local::Local;
 
-mod studio;
-pub use studio::Studio;
-
 pub trait Backend {
     async fn new(params: Params) -> anyhow::Result<Self>
     where

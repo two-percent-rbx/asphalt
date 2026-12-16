@@ -41,8 +41,6 @@ pub enum SyncTarget {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Write assets to the Roblox Studio content folder.
-    Studio,
     /// Write assets to the .asphalt-debug folder.
     Debug,
     /// Write animations and models as .rbxm files beside the generated code,

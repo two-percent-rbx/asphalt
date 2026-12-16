@@ -177,7 +177,7 @@ async fn process_entry(
 
     let always_target = matches!(
         state.params.target,
-        SyncTarget::Studio | SyncTarget::Debug | SyncTarget::Local { .. }
+        SyncTarget::Debug | SyncTarget::Local { .. }
     );
     let is_new = always_target || lockfile_entry.is_none();
 

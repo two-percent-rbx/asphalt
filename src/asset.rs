@@ -252,7 +252,6 @@ pub enum RobloxModelFormat {
 #[derive(Debug, Clone)]
 pub enum AssetRef {
     Cloud(u64),
-    Studio(String),
     Local(LocalInstance),
 }
 
@@ -271,7 +270,6 @@ impl fmt::Display for AssetRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             AssetRef::Cloud(id) => write!(f, "rbxassetid://{id}"),
-            AssetRef::Studio(name) => write!(f, "rbxasset://{name}"),
             AssetRef::Local(instance) => write!(f, "{}", instance.path),
         }
     }

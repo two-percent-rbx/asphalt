@@ -27,7 +27,6 @@ mod watch;
 enum TargetBackend {
     Cloud(backend::Cloud),
     Debug(backend::Debug),
-    Studio(backend::Studio),
     Local(backend::Local),
 }
 
@@ -41,7 +40,6 @@ impl TargetBackend {
         match self {
             Self::Cloud(cloud_backend) => cloud_backend.sync(asset, lockfile_entry).await,
             Self::Debug(debug_backend) => debug_backend.sync(asset, lockfile_entry).await,
-            Self::Studio(studio_backend) => studio_backend.sync(asset, lockfile_entry).await,
             Self::Local(local_backend) => {
                 local_backend.sync(input_name, asset, lockfile_entry).await
             }
@@ -116,9 +114,6 @@ async fn sync_once(args: SyncArgs, mp: MultiProgress) -> anyhow::Result<()> {
                 }
                 SyncTarget::Cloud { dry_run: true } => None,
                 SyncTarget::Debug => Some(TargetBackend::Debug(backend::Debug::new(params).await?)),
-                SyncTarget::Studio => {
-                    Some(TargetBackend::Studio(backend::Studio::new(params).await?))
-                }
                 SyncTarget::Local { .. } => {
                     Some(TargetBackend::Local(backend::Local::new(&config).await?))
                 }
