@@ -4,12 +4,15 @@ use std::{fs, path::Path};
 
 pub struct Project {
     pub dir: TempDir,
+    /// Stands in for Studio's content folder, so no test writes to the real one
+    pub content: TempDir,
 }
 
 impl Project {
     pub fn new() -> Self {
         Self {
             dir: TempDir::new().unwrap(),
+            content: TempDir::new().unwrap(),
         }
     }
 
@@ -50,6 +53,7 @@ impl Project {
         let mut cmd = cargo_bin_cmd!();
         cmd.env("ASPHALT_TEST", "true");
         cmd.env("ASPHALT_API_KEY", "test");
+        cmd.env("ASPHALT_CONTENT_PATH", self.content.path());
         cmd.current_dir(self.dir.path());
         cmd
     }

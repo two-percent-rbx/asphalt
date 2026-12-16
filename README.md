@@ -65,7 +65,7 @@ There are three targets you can use to sync assets:
 
 -   `debug`: Syncs assets to an `.asphalt-debug` folder in the current directory. You can use this option see how Asphalt will process your files.
 
--   `local`: Writes your animations and models as `.rbxm` files for Rojo to sync into your game, without uploading anything or needing an API key. This is how you test assets in Studio before uploading them. See [Local sync](#local-sync).
+-   `local`: Tests every asset in Studio before you upload it, without uploading anything or needing an API key. It writes your animations and models as `.rbxm` files for Rojo to sync into your game, and copies your images, sounds, videos and meshes into Studio's content folder. See [Local sync](#local-sync).
 
 ```bash
 asphalt sync # Equivalent to cloud
@@ -206,7 +206,7 @@ The lockfile keys an FBX animation by the KeyframeSequence it converts to, not b
 
 ## Local sync
 
-`asphalt sync local` lets a game use its assets in Studio before they're uploaded. It needs no API key, uploads nothing and doesn't change `asphalt.lock.toml`.
+`asphalt sync local` lets a game use all its assets in Studio before they're uploaded. It needs no API key, uploads nothing and doesn't change `asphalt.lock.toml`.
 
 Every asset that can be an instance is processed as `cloud` would process it, then written as a binary `.rbxm` to the input's local folder, in folders that mirror the input's paths. These are animations (`.rbxm` and `.rbxmx` KeyframeSequences and CurveAnimations, and [FBX animations](#fbx-animations), converted) and Roblox models (`.rbxm` and `.rbxmx`). Each file is named `<stem>.rbxm`, and its one root instance is renamed to `<stem>`, so Rojo serves `assets/animations/run.fbx` as `animations/run` under the folder. A model must have exactly one root instance. A file is only written when its bytes change, so Rojo doesn't resend everything on each run.
 
@@ -214,9 +214,13 @@ Asphalt lists the files it writes in the folder's `.asphalt-local`, a JSON file 
 
 The folder can't be the project directory, hold any input's `output_path`, overlap any input's `path` (so `cloud` never uploads what `local` writes), or overlap another input's `local_path`. Paths are compared ignoring case.
 
-The generated code finds those instances from the generated module, under the same keys as `cloud`, typed as `KeyframeSequence`, `CurveAnimation`, `Model`, `Folder` or `Instance` by the root's class. Assets that can't be instances (sounds, images, videos, meshes) keep the ids in the lockfile. One that hasn't been uploaded is left out of the generated code, with a warning.
+The generated code finds those instances from the generated module, under the same keys as `cloud`, typed as `KeyframeSequence`, `CurveAnimation`, `Model`, `Folder` or `Instance` by the root's class. Assets that can't be instances (sounds, images, videos, meshes) are processed as `cloud` processes them (SVGs become PNGs, and alpha bleeding applies), then copied into the project's own folder in Studio's content folder, named `.asphalt-<project>-<hash of its path>`. Each file is named by its hash, so a changed file is a new file and one that hasn't changed isn't written again. Studio loads them as `rbxasset://` paths. The folder has the same `.asphalt-local` manifest, with the same rules, as an instance folder: Asphalt deletes only the files it listed that no input file wrote this run, refuses a folder that holds files but no manifest, and won't write or delete through a link or outside the folder.
+
+Studio has to be installed, as Asphalt finds its content folder from the install. Set `ASPHALT_CONTENT_PATH` to the content folder to use another one, as tests do. If the folder can't be found, `local` warns, still writes the instances, and keeps those assets' ids from the lockfile as before. One that hasn't been uploaded is then left out of the generated code, with a warning.
 
 Rojo puts the instances in the game in Studio, and a KeyframeSequence only plays there. So an instance whose file, as it is now, has an id in the lockfile is found only in Studio (`RunService:IsStudio()`), and everywhere else the module gives the id as `cloud` would, typed `KeyframeSequence | string` (or `| Content`, with `content = true`), the same in the TypeScript declarations. One without an id is found everywhere, typed as its instance alone: a game published with it plays no KeyframeSequence for it, and waits for the folder if it wasn't published with it, so run `cloud` before publishing.
+
+A file in the content folder is the same: with an id in the lockfile it is its `rbxasset://` path in Studio and the id everywhere else; without one it is only the `rbxasset://` path, which loads in Studio and nowhere else, so run `cloud` before publishing.
 
 ```toml
 [codegen]
@@ -247,7 +251,10 @@ local assets = {
 		walk = find({ "animations", "walk" }) :: KeyframeSequence,
 	},
 	sounds = {
-		jump = "rbxassetid://123456789",
+		-- uploaded: an id outside Studio
+		jump = if is_studio then "rbxasset://.asphalt-game-1a2b3c4d/9f2c.ogg" else "rbxassetid://123456789",
+		-- not uploaded yet: Studio only
+		land = "rbxasset://.asphalt-game-1a2b3c4d/77ab.ogg",
 	},
 }
 ```

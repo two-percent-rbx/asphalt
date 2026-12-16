@@ -8,6 +8,10 @@ declare const assets: {
 	forms: {
 		hero: Model
 	}
+	images: {
+		icon: string
+		new: string
+	}
 	sounds: {
 		hit: string
 	}

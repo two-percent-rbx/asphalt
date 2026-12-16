@@ -181,8 +181,7 @@ async fn process_entry(
     );
     let is_new = always_target || lockfile_entry.is_none();
 
-    // Local sync writes only instances, which processing doesn't change.
-    if is_new && !is_local {
+    if is_new {
         let font_db = state.params.font_db.clone();
         let bleed = state.bleed;
 

@@ -8,6 +8,9 @@ use std::path::PathBuf;
 mod cloud;
 pub use cloud::Cloud;
 
+pub mod content;
+pub use content::ContentFolder;
+
 mod debug;
 pub use debug::Debug;
 

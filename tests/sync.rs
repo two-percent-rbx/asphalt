@@ -687,7 +687,7 @@ fn local_uses_the_lockfile_id_outside_studio() {
 }
 
 #[test]
-fn local_keeps_lockfile_ids_for_other_assets() {
+fn local_writes_other_assets_to_the_content_folder() {
     let project = Project::new();
     project.write_config(local_config());
     let sound = project.add_file_at("input/sounds/hit.ogg", "test1.png");
@@ -713,18 +713,16 @@ fn local_keeps_lockfile_ids_for_other_assets() {
     };
     project.write_lockfile(lockfile.clone());
 
-    project
-        .run()
-        .args(["sync", "local"])
-        .assert()
-        .success()
-        .stderr(contains("sounds/new.ogg is left out"));
+    project.run().args(["sync", "local"]).assert().success();
 
     project
         .dir
         .child("output/assets.luau")
-        .assert(contains("[\"sounds/hit.ogg\"] = \"rbxassetid://777\""))
-        .assert(contains("new.ogg").not())
+        .assert(contains(
+            "[\"sounds/hit.ogg\"] = if is_studio then \"rbxasset://.asphalt-",
+        ))
+        .assert(contains(".ogg\" else \"rbxassetid://777\","))
+        .assert(contains("[\"sounds/new.ogg\"] = \"rbxasset://.asphalt-"))
         .assert(contains("local function find").not());
 
     project
@@ -1277,4 +1275,148 @@ fn local_does_not_write_its_manifest_through_a_link() {
         .stderr(contains("is a link, so Asphalt won't write through it"));
 
     victim.assert(r#"{"files":[]} "#);
+}
+
+fn content_folder(project: &Project) -> std::path::PathBuf {
+    let mut folders: Vec<_> = fs::read_dir(project.content.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(folders.len(), 1, "{folders:?}");
+    folders.remove(0)
+}
+
+fn content_files(project: &Project) -> Vec<String> {
+    let mut names: Vec<_> = fs::read_dir(content_folder(project))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+        .filter(|name| name != ".asphalt-local")
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn local_writes_images_to_the_content_folder() {
+    let project = Project::new();
+    project.write_config(local_config());
+    let uploaded = project.add_file_at("input/images/icon.png", "test1.png");
+    let new = project.add_file_at("input/images/new.png", "test2.jpg");
+
+    let mut table = toml::Table::new();
+    table.insert("version".into(), 2.into());
+    table.insert("inputs".into(), {
+        let mut inputs = toml::Table::new();
+        inputs.insert("assets".into(), {
+            let mut assets = toml::Table::new();
+            assets.insert(hash(&uploaded), {
+                let mut entry = toml::Table::new();
+                entry.insert("asset_id".into(), toml::Value::Integer(555));
+                entry.into()
+            });
+            assets.into()
+        });
+        inputs.into()
+    });
+    project.write_lockfile(table);
+
+    project.run().args(["sync", "local"]).assert().success();
+
+    assert_eq!(content_files(&project), {
+        let mut names = vec![
+            format!("{}.png", hash(&uploaded)),
+            format!("{}.png", hash(&new)),
+        ];
+        names.sort();
+        names
+    });
+    let folder = content_folder(&project);
+    let folder_name = folder.file_name().unwrap().to_string_lossy().to_string();
+    assert!(folder_name.starts_with(".asphalt-"));
+
+    project
+        .dir
+        .child("output/assets.luau")
+        .assert(contains(format!(
+            "[\"images/icon.png\"] = if is_studio then \"rbxasset://{folder_name}/{}.png\" else \"rbxassetid://555\",",
+            hash(&uploaded)
+        )))
+        .assert(contains(format!(
+            "[\"images/new.png\"] = \"rbxasset://{folder_name}/{}.png\",",
+            hash(&new)
+        )));
+}
+
+#[test]
+fn local_deletes_stale_content_files_and_keeps_others() {
+    let project = Project::new();
+    project.write_config(local_config());
+    let kept = project.add_file_at("input/images/keep.png", "test1.png");
+    let removed = project.add_file_at("input/images/gone.png", "test2.jpg");
+
+    project.run().args(["sync", "local"]).assert().success();
+    assert_eq!(content_files(&project).len(), 2);
+
+    let folder = content_folder(&project);
+    fs::write(folder.join("mine.txt"), "not asphalt's").unwrap();
+
+    fs::remove_file(removed.path()).unwrap();
+    project.run().args(["sync", "local"]).assert().success();
+
+    assert_eq!(
+        content_files(&project),
+        vec![format!("{}.png", hash(&kept)), "mine.txt".to_string()]
+    );
+}
+
+#[test]
+fn local_does_not_write_content_through_a_link() {
+    let project = Project::new();
+    project.write_config(local_config());
+    project.add_file_at("input/images/keep.png", "test1.png");
+    project.run().args(["sync", "local"]).assert().success();
+
+    let folder = content_folder(&project);
+    let outside = assert_fs::TempDir::new().unwrap();
+    fs::write(outside.path().join("victim.png"), "x").unwrap();
+    let manifest = fs::read_to_string(folder.join(".asphalt-local")).unwrap();
+    fs::write(
+        folder.join(".asphalt-local"),
+        manifest.replace("\"files\": [", "\"files\": [\n    \"../victim.png\","),
+    )
+    .unwrap();
+
+    project
+        .run()
+        .args(["sync", "local"])
+        .assert()
+        .failure()
+        .stderr(contains("isn't the path of a file"));
+    assert!(outside.path().join("victim.png").exists());
+}
+
+#[test]
+fn local_warns_when_the_content_folder_is_missing() {
+    let project = Project::new();
+    project.write_config(local_config());
+    add_models(&project);
+    project.add_file_at("input/images/icon.png", "test1.png");
+
+    project
+        .run()
+        .env(
+            "ASPHALT_CONTENT_PATH",
+            project.content.path().join("missing"),
+        )
+        .args(["sync", "local"])
+        .assert()
+        .success()
+        .stderr(contains("content folder"))
+        .stderr(contains("images/icon.png is left out"));
+
+    project
+        .dir
+        .child("output/assets_local/models/hero.rbxm")
+        .assert(predicate::path::exists());
+    assert!(!project.content.path().join("missing").exists());
 }

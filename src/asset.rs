@@ -253,6 +253,7 @@ pub enum RobloxModelFormat {
 pub enum AssetRef {
     Cloud(u64),
     Local(LocalInstance),
+    Content(ContentFile),
 }
 
 /// An instance file written by `sync local`.
@@ -266,10 +267,22 @@ pub struct LocalInstance {
     pub asset_id: Option<u64>,
 }
 
+/// A file `sync local` wrote to Studio's content folder.
+#[derive(Debug, Clone)]
+pub struct ContentFile {
+    /// Relative to the project's folder in the content folder
+    pub file: RelativePathBuf,
+    /// The path `rbxasset://` starts from
+    pub uri: String,
+    /// The id in the lockfile, which the generated code uses outside Studio
+    pub asset_id: Option<u64>,
+}
+
 impl fmt::Display for AssetRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             AssetRef::Cloud(id) => write!(f, "rbxassetid://{id}"),
+            AssetRef::Content(file) => write!(f, "rbxasset://{}", file.uri),
             AssetRef::Local(instance) => write!(f, "{}", instance.path),
         }
     }

@@ -1,5 +1,6 @@
+use super::content::ContentFolder;
 use crate::{
-    asset::{Asset, AssetRef, LocalInstance},
+    asset::{Asset, AssetRef, ContentFile, LocalInstance},
     config::Config,
     lockfile::LockfileEntry,
 };
@@ -21,6 +22,14 @@ use walkdir::WalkDir;
 /// it into the game.
 pub const MANIFEST_NAME: &str = ".asphalt-local";
 
+/// What a folder's manifest lists: instance files in a local folder, or any
+/// file in a content folder.
+#[derive(Clone, Copy)]
+pub enum FileKind {
+    Instance,
+    Content,
+}
+
 #[derive(Serialize)]
 struct Manifest<'a> {
     files: &'a BTreeSet<RelativePathBuf>,
@@ -32,9 +41,11 @@ struct RawManifest {
 }
 
 /// Writes each input's animations and models as `.rbxm` files to the input's
-/// local folder. Other assets keep the ids in the lockfile.
+/// local folder, and every other asset to Studio's content folder when it's
+/// found. Without it, those keep the ids in the lockfile.
 pub struct Local {
     folders: HashMap<String, LocalFolder>,
+    content: Option<ContentFolder>,
 }
 
 struct LocalFolder {
@@ -46,7 +57,7 @@ struct LocalFolder {
 }
 
 impl Local {
-    pub async fn new(config: &Config) -> anyhow::Result<Self> {
+    pub async fn new(config: &Config, content: Option<ContentFolder>) -> anyhow::Result<Self> {
         let inputs: Vec<InputPaths> = config
             .inputs
             .iter()
@@ -67,7 +78,7 @@ impl Local {
                 input.name,
                 path.display()
             );
-            let listed = claim_folder(&path)
+            let listed = claim_folder(&path, FileKind::Instance)
                 .await
                 .with_context(|| format!("Can't use the local_path of input {}", input.name))?;
             let canonical_path = fs::canonicalize(&path).await?;
@@ -81,7 +92,7 @@ impl Local {
             );
         }
 
-        Ok(Self { folders })
+        Ok(Self { folders, content })
     }
 
     pub async fn sync(
@@ -91,9 +102,16 @@ impl Local {
         lockfile_entry: Option<&LockfileEntry>,
     ) -> anyhow::Result<Option<AssetRef>> {
         if !asset.is_instance() {
+            if let Some(content) = &self.content {
+                let file = content.write(asset).await?;
+                return Ok(Some(AssetRef::Content(ContentFile {
+                    asset_id: lockfile_entry.map(|entry| entry.asset_id),
+                    ..file
+                })));
+            }
             if lockfile_entry.is_none() {
                 warn!(
-                    "{} is left out of the generated code: it can't be an instance and hasn't been uploaded",
+                    "{} is left out of the generated code: it can't be an instance, hasn't been uploaded and Studio's content folder wasn't found",
                     asset.path
                 );
             }
@@ -116,24 +134,16 @@ impl Local {
             tokio::task::spawn_blocking(move || instance_file(&data, is_xml, &name)).await??;
 
         let path = asset.path.with_extension("rbxm");
-        let target = path.to_logical_path(&folder.path);
 
         let mut listed = folder.listed.lock().await;
-        check_no_links(&folder.path, &path).await?;
-        if !listed.contains(&path) {
-            if let Ok(existing) = fs::read(&target).await
-                && existing != data
-            {
-                bail!(
-                    "{} is in the way: Asphalt didn't write it, so it won't overwrite it",
-                    target.display()
-                );
-            }
-            listed.insert(path.clone());
-            write_manifest(&folder.path, &listed).await?;
-        }
-        let target = create_parent_inside(&folder.canonical_path, &target).await?;
-        write_if_changed(&target, &data).await?;
+        write_listed(
+            &folder.path,
+            &folder.canonical_path,
+            &mut listed,
+            &path,
+            &data,
+        )
+        .await?;
         drop(listed);
 
         Ok(Some(AssetRef::Local(LocalInstance {
@@ -142,6 +152,33 @@ impl Local {
             asset_id: lockfile_entry.map(|entry| entry.asset_id),
         })))
     }
+}
+
+/// Writes `data` to `path` in the folder, listing the file in the manifest
+/// first, and refusing to replace a file the manifest doesn't list.
+pub async fn write_listed(
+    folder: &Path,
+    canonical_folder: &Path,
+    listed: &mut BTreeSet<RelativePathBuf>,
+    path: &RelativePathBuf,
+    data: &[u8],
+) -> anyhow::Result<()> {
+    let target = path.to_logical_path(folder);
+    check_no_links(folder, path).await?;
+    if !listed.contains(path) {
+        if let Ok(existing) = fs::read(&target).await
+            && existing != data
+        {
+            bail!(
+                "{} is in the way: Asphalt didn't write it, so it won't overwrite it",
+                target.display()
+            );
+        }
+        listed.insert(path.clone());
+        write_manifest(folder, listed).await?;
+    }
+    let target = create_parent_inside(canonical_folder, &target).await?;
+    write_if_changed(&target, data).await
 }
 
 struct InputPaths<'a> {
@@ -225,21 +262,29 @@ fn folded(path: &Path) -> anyhow::Result<RelativePathBuf> {
 /// The files a local folder's manifest lists. A folder without a manifest is
 /// claimed with an empty one, unless it already holds models Asphalt can't
 /// tell from the user's.
-async fn claim_folder(folder: &Path) -> anyhow::Result<BTreeSet<RelativePathBuf>> {
-    if let Some(files) = read_manifest(folder).await? {
+pub async fn claim_folder(
+    folder: &Path,
+    kind: FileKind,
+) -> anyhow::Result<BTreeSet<RelativePathBuf>> {
+    if let Some(files) = read_manifest(folder, kind).await? {
         return Ok(files);
     }
 
-    let has_models = folder.exists()
+    let has_files = folder.exists()
         && WalkDir::new(folder).into_iter().any(|entry| {
             entry.is_ok_and(|entry| {
                 entry.file_type().is_file()
-                    && entry.path().extension().is_some_and(|ext| ext == "rbxm")
+                    && match kind {
+                        FileKind::Instance => {
+                            entry.path().extension().is_some_and(|ext| ext == "rbxm")
+                        }
+                        FileKind::Content => true,
+                    }
             })
         });
-    if has_models {
+    if has_files {
         bail!(
-            "{} holds .rbxm files but no {MANIFEST_NAME}, so Asphalt can't tell its own files from others. Empty it, or choose another local_path",
+            "{} holds files but no {MANIFEST_NAME}, so Asphalt can't tell its own files from others. Empty it, or choose another folder",
             folder.display()
         );
     }
@@ -250,9 +295,12 @@ async fn claim_folder(folder: &Path) -> anyhow::Result<BTreeSet<RelativePathBuf>
 }
 
 /// The files a local folder's manifest lists, or `None` without a manifest.
-/// A manifest with any entry that isn't a `.rbxm` file inside the folder is
+/// A manifest with any entry that isn't a file of its kind inside the folder is
 /// refused whole, as a corrupt one is.
-async fn read_manifest(folder: &Path) -> anyhow::Result<Option<BTreeSet<RelativePathBuf>>> {
+pub async fn read_manifest(
+    folder: &Path,
+    kind: FileKind,
+) -> anyhow::Result<Option<BTreeSet<RelativePathBuf>>> {
     let manifest_path = folder.join(MANIFEST_NAME);
     let data = match fs::read(&manifest_path).await {
         Ok(data) => data,
@@ -265,28 +313,39 @@ async fn read_manifest(folder: &Path) -> anyhow::Result<Option<BTreeSet<Relative
     let files = manifest
         .files
         .iter()
-        .map(|entry| manifest_entry(entry))
+        .map(|entry| manifest_entry(entry, kind))
         .collect::<anyhow::Result<_>>()
         .with_context(context)?;
     Ok(Some(files))
 }
 
-/// A manifest entry: a plain `/`-separated path to a `.rbxm` file in the folder.
-fn manifest_entry(entry: &str) -> anyhow::Result<RelativePathBuf> {
+/// A manifest entry: a plain `/`-separated path to a file in the folder,
+/// which for instances is a `.rbxm` file.
+fn manifest_entry(entry: &str, kind: FileKind) -> anyhow::Result<RelativePathBuf> {
     let path = RelativePath::new(entry);
     let is_plain_name = |name: &str| !name.is_empty() && !name.ends_with(['.', ' ']);
     let is_valid = !entry.contains(['\\', ':'])
         && !Path::new(entry).is_absolute()
         && entry.split('/').all(is_plain_name)
         && path.normalize() == path
-        && entry.ends_with(".rbxm");
+        && entry != MANIFEST_NAME
+        && match kind {
+            FileKind::Instance => entry.ends_with(".rbxm"),
+            FileKind::Content => true,
+        };
     if !is_valid {
-        bail!("{entry:?} isn't the path of a .rbxm file in the folder");
+        match kind {
+            FileKind::Instance => bail!("{entry:?} isn't the path of a .rbxm file in the folder"),
+            FileKind::Content => bail!("{entry:?} isn't the path of a file in the folder"),
+        }
     }
     Ok(path.to_relative_path_buf())
 }
 
-async fn write_manifest(folder: &Path, files: &BTreeSet<RelativePathBuf>) -> anyhow::Result<()> {
+pub async fn write_manifest(
+    folder: &Path,
+    files: &BTreeSet<RelativePathBuf>,
+) -> anyhow::Result<()> {
     let mut json = serde_json::to_string_pretty(&Manifest { files })?;
     json.push('\n');
     check_no_links(folder, RelativePath::new(MANIFEST_NAME)).await?;
@@ -314,7 +373,10 @@ async fn check_no_links(folder: &Path, path: &RelativePath) -> anyhow::Result<()
 
 /// Creates the parent directories of `target` and gives its path through
 /// them once links are followed, as long as that's inside the folder.
-async fn create_parent_inside(canonical_folder: &Path, target: &Path) -> anyhow::Result<PathBuf> {
+pub async fn create_parent_inside(
+    canonical_folder: &Path,
+    target: &Path,
+) -> anyhow::Result<PathBuf> {
     let (Some(parent), Some(file_name)) = (target.parent(), target.file_name()) else {
         bail!("{} isn't a file", target.display());
     };
@@ -407,10 +469,11 @@ pub async fn write_if_changed(path: &Path, data: &[u8]) -> anyhow::Result<()> {
 /// deleted unless every stale file resolves to a path inside the folder.
 pub async fn clean(
     folder: &Path,
+    kind: FileKind,
     expected: &HashSet<RelativePathBuf>,
     should_keep_stale: bool,
 ) -> anyhow::Result<()> {
-    let listed = read_manifest(folder).await?.unwrap_or_default();
+    let listed = read_manifest(folder, kind).await?.unwrap_or_default();
     let stale: Vec<&RelativePathBuf> = listed
         .iter()
         .filter(|path| !expected.contains(*path))
@@ -434,7 +497,7 @@ pub async fn clean(
 
     for (target, path) in deletions {
         info!(
-            "Deleting stale instance: {}",
+            "Deleting stale file: {}",
             path.to_logical_path(folder).display()
         );
         fs::remove_file(&target).await?;
@@ -498,7 +561,7 @@ async fn remove_empty_parents(
 
 #[cfg(test)]
 mod tests {
-    use super::{InputPaths, check_local_paths, manifest_entry};
+    use super::{FileKind, InputPaths, check_local_paths, manifest_entry};
     use std::path::{Path, PathBuf};
 
     fn input<'a>(name: &'a str, prefix: &str, local_path: &str) -> InputPaths<'a> {
@@ -550,9 +613,9 @@ mod tests {
 
     #[test]
     fn manifest_lists_rbxm_files_in_the_folder() {
-        assert!(manifest_entry("one.rbxm").is_ok());
-        assert!(manifest_entry("anims/one.rbxm").is_ok());
-        assert!(manifest_entry("anims/.hidden/one.rbxm").is_ok());
+        assert!(manifest_entry("one.rbxm", FileKind::Instance).is_ok());
+        assert!(manifest_entry("anims/one.rbxm", FileKind::Instance).is_ok());
+        assert!(manifest_entry("anims/.hidden/one.rbxm", FileKind::Instance).is_ok());
     }
 
     #[test]
@@ -581,7 +644,10 @@ mod tests {
             "anims/one.rbxmx",
             "anims",
         ] {
-            assert!(manifest_entry(entry).is_err(), "{entry:?} was accepted");
+            assert!(
+                manifest_entry(entry, FileKind::Instance).is_err(),
+                "{entry:?} was accepted"
+            );
         }
     }
 }

@@ -18,6 +18,10 @@ local assets = {
 	forms = {
 		hero = find({ "forms", "hero" }) :: Model,
 	},
+	images = {
+		icon = if is_studio then "rbxasset://.asphalt-game-1234abcd/aa11.png" else "rbxassetid://4321",
+		new = "rbxasset://.asphalt-game-1234abcd/bb22.png",
+	},
 	sounds = {
 		hit = "rbxassetid://1234",
 	},

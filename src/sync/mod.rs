@@ -89,6 +89,11 @@ async fn sync_once(args: SyncArgs, mp: MultiProgress) -> anyhow::Result<()> {
         db
     });
 
+    let content = matches!(target, SyncTarget::Local { .. })
+        .then(|| backend::ContentFolder::locate(&config.project_dir))
+        .flatten();
+    let content_path = content.as_ref().map(|content| content.path().to_path_buf());
+
     let (event_tx, event_rx) = mpsc::unbounded_channel::<Event>();
 
     let collector_handle = tokio::spawn({
@@ -114,9 +119,9 @@ async fn sync_once(args: SyncArgs, mp: MultiProgress) -> anyhow::Result<()> {
                 }
                 SyncTarget::Cloud { dry_run: true } => None,
                 SyncTarget::Debug => Some(TargetBackend::Debug(backend::Debug::new(params).await?)),
-                SyncTarget::Local { .. } => {
-                    Some(TargetBackend::Local(backend::Local::new(&config).await?))
-                }
+                SyncTarget::Local { .. } => Some(TargetBackend::Local(
+                    backend::Local::new(&config, content).await?,
+                )),
             }
         },
     };
@@ -142,7 +147,13 @@ async fn sync_once(args: SyncArgs, mp: MultiProgress) -> anyhow::Result<()> {
     let is_local = matches!(target, SyncTarget::Local { .. });
 
     if is_local {
-        clean_local_folders(&config, &results.input_sources, results.any_failed).await?;
+        clean_local_folders(
+            &config,
+            content_path.as_deref(),
+            &results.input_sources,
+            results.any_failed,
+        )
+        .await?;
     }
 
     for (input_name, source) in results.input_sources {
@@ -195,18 +206,27 @@ async fn sync_once(args: SyncArgs, mp: MultiProgress) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Deletes the instance files that no input file wrote this run.
+/// Deletes the instance files, and the files in Studio's content folder, that
+/// no input file wrote this run.
 async fn clean_local_folders(
     config: &Config,
+    content_path: Option<&std::path::Path>,
     input_sources: &HashMap<String, codegen::NodeSource>,
     any_failed: bool,
 ) -> anyhow::Result<()> {
+    let mut content_files = HashSet::<RelativePathBuf>::new();
+
     for (input_name, input) in &config.inputs {
         let mut written = HashMap::<&RelativePathBuf, &RelativePathBuf>::new();
 
         for (source_path, asset_ref) in input_sources.get(input_name).into_iter().flatten() {
-            let AssetRef::Local(instance) = asset_ref else {
-                continue;
+            let instance = match asset_ref {
+                AssetRef::Local(instance) => instance,
+                AssetRef::Content(file) => {
+                    content_files.insert(file.file.clone());
+                    continue;
+                }
+                AssetRef::Cloud(_) => continue,
             };
             if let Some(other_path) = written.insert(&instance.path, source_path) {
                 bail!(
@@ -222,7 +242,17 @@ async fn clean_local_folders(
 
         let expected: HashSet<RelativePathBuf> = written.into_keys().cloned().collect();
         let folder = config.project_dir.join(input.local_path(input_name));
-        backend::local::clean(&folder, &expected, any_failed).await?;
+        backend::local::clean(
+            &folder,
+            backend::local::FileKind::Instance,
+            &expected,
+            any_failed,
+        )
+        .await?;
+    }
+
+    if let Some(content_path) = content_path {
+        backend::content::clean(content_path, &content_files, any_failed).await?;
     }
 
     Ok(())

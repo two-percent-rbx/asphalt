@@ -16,6 +16,12 @@ pub enum Node {
         type_name: &'static str,
         uploaded: Option<Box<Node>>,
     },
+    /// A file in Studio's content folder, with what `cloud` would generate
+    /// for it, used outside Studio
+    ContentFile {
+        local: Box<Node>,
+        uploaded: Option<Box<Node>>,
+    },
 }
 
 pub enum Language {
@@ -45,7 +51,13 @@ pub fn create_node(source: &NodeSource, config: &config::Codegen) -> Node {
                     .asset_id
                     .map(|id| Box::new(id_node(&AssetRef::Cloud(id)))),
             },
-            _ => id_node(value),
+            AssetRef::Content(file) => Node::ContentFile {
+                local: Box::new(id_node(value)),
+                uploaded: file
+                    .asset_id
+                    .map(|id| Box::new(id_node(&AssetRef::Cloud(id)))),
+            },
+            AssetRef::Cloud(_) => id_node(value),
         };
 
         match config.style {
@@ -182,10 +194,10 @@ fn has_instance(node: &Node) -> bool {
     }
 }
 
-fn has_uploaded_instance(node: &Node) -> bool {
+fn uses_is_studio(node: &Node) -> bool {
     match node {
-        Node::Table(map) => map.values().any(has_uploaded_instance),
-        Node::Instance { uploaded, .. } => uploaded.is_some(),
+        Node::Table(map) => map.values().any(uses_is_studio),
+        Node::Instance { uploaded, .. } | Node::ContentFile { uploaded, .. } => uploaded.is_some(),
         _ => false,
     }
 }
@@ -220,6 +232,7 @@ fn generate_ts_node(node: &Node, indent: usize) -> String {
         Node::String(_) => "string".to_string(),
         Node::Content(_) => "Content".to_string(),
         Node::Number(_) => "number".to_string(),
+        Node::ContentFile { local, .. } => generate_ts_node(local, indent),
         Node::Instance {
             type_name,
             uploaded,
@@ -233,7 +246,7 @@ fn generate_ts_node(node: &Node, indent: usize) -> String {
 
 fn generate_luau(name: &str, node: &Node, local_root: Option<&str>) -> String {
     let body = generate_luau_node(node, 0);
-    let is_studio = if has_uploaded_instance(node) {
+    let is_studio = if uses_is_studio(node) {
         "local is_studio = game:GetService(\"RunService\"):IsStudio()\n\n"
     } else {
         ""
@@ -274,6 +287,16 @@ fn generate_luau_node(node: &Node, indent: usize) -> String {
         Node::String(s) => format!("\"{s}\""),
         Node::Content(s) => format!("Content.fromUri(\"{s}\")"),
         Node::Number(n) => format!("{n}"),
+        Node::ContentFile { local, uploaded } => {
+            let local = generate_luau_node(local, indent);
+            match uploaded {
+                Some(uploaded) => format!(
+                    "if is_studio then {local} else {}",
+                    generate_luau_node(uploaded, indent)
+                ),
+                None => local,
+            }
+        }
         Node::Instance {
             path,
             type_name,
@@ -382,6 +405,22 @@ mod tests {
             RelativePathBuf::from("sounds/hit.ogg"),
             AssetRef::Cloud(1234),
         );
+        source.insert(
+            RelativePathBuf::from("images/icon.png"),
+            AssetRef::Content(crate::asset::ContentFile {
+                file: RelativePathBuf::from("aa11.png"),
+                uri: ".asphalt-game-1234abcd/aa11.png".to_string(),
+                asset_id: Some(4321),
+            }),
+        );
+        source.insert(
+            RelativePathBuf::from("images/new.png"),
+            AssetRef::Content(crate::asset::ContentFile {
+                file: RelativePathBuf::from("bb22.png"),
+                uri: ".asphalt-game-1234abcd/bb22.png".to_string(),
+                asset_id: None,
+            }),
+        );
 
         create_node(&source, config)
     }
@@ -418,6 +457,30 @@ mod tests {
         ));
         let typescript = generate_code(Language::TypeScript, "assets", &node, None).unwrap();
         assert!(typescript.contains("prime: KeyframeSequence | Content"));
+        assert!(luau.contains(
+            "icon = if is_studio then Content.fromUri(\"rbxasset://.asphalt-game-1234abcd/aa11.png\") else Content.fromUri(\"rbxassetid://4321\"),"
+        ));
+        assert!(
+            luau.contains("new = Content.fromUri(\"rbxasset://.asphalt-game-1234abcd/bb22.png\"),")
+        );
+        assert!(typescript.contains("icon: Content"));
+    }
+
+    #[test]
+    fn test_content_file_without_an_id_needs_no_studio_check() {
+        let mut source = NodeSource::new();
+        source.insert(
+            RelativePathBuf::from("new.png"),
+            AssetRef::Content(crate::asset::ContentFile {
+                file: RelativePathBuf::from("bb22.png"),
+                uri: ".asphalt-game-1234abcd/bb22.png".to_string(),
+                asset_id: None,
+            }),
+        );
+        let node = create_node(&source, &config::Codegen::default());
+        let luau = generate_code(Language::Luau, "assets", &node, None).unwrap();
+        assert!(!luau.contains("is_studio"));
+        assert!(luau.contains("rbxasset://.asphalt-game-1234abcd/bb22.png"));
     }
 
     #[test]
