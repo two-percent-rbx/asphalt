@@ -9,7 +9,7 @@ use crate::{
 use anyhow::{Context, bail};
 use indicatif::MultiProgress;
 use log::{info, warn};
-use relative_path::RelativePathBuf;
+use relative_path::{RelativePath, RelativePathBuf};
 use resvg::usvg::fontdb;
 use std::{
     collections::{HashMap, HashSet},
@@ -168,30 +168,32 @@ async fn sync_once(args: SyncArgs, mp: MultiProgress) -> anyhow::Result<()> {
 
     // Local writes every input as a folder module. Cloud writes one only for
     // an input with instances, its models, or that had them before a failed
-    // sync, whose files are kept.
-    let folder_modules: HashSet<&str> = config
-        .inputs
-        .iter()
-        .filter(|(input_name, input)| {
-            let has_instances = results
-                .input_sources
-                .get(*input_name)
-                .is_some_and(|source| {
-                    source
-                        .values()
-                        .any(|asset_ref| matches!(asset_ref, AssetRef::Local(_)))
-                });
-            is_local
-                || has_instances
-                || (results.any_failed
-                    && config
-                        .project_dir
-                        .join(input.module_folder(input_name))
-                        .join(backend::local::MANIFEST_NAME)
-                        .is_file())
-        })
-        .map(|(input_name, _)| input_name.as_str())
-        .collect();
+    // sync, whose files are kept. Nothing is written or deleted through a link
+    // from the output_path down.
+    let mut folder_modules = HashSet::<&str>::new();
+    for (input_name, input) in &config.inputs {
+        let has_instances = results.input_sources.get(input_name).is_some_and(|source| {
+            source
+                .values()
+                .any(|asset_ref| matches!(asset_ref, AssetRef::Local(_)))
+        });
+        let output_dir = config.project_dir.join(&input.output_path);
+        let base_name = RelativePath::new(input.output_basename(input_name));
+        let kept_after_failure = results.any_failed
+            && fs_err::symlink_metadata(
+                base_name
+                    .join(backend::local::MANIFEST_NAME)
+                    .to_logical_path(&output_dir),
+            )
+            .is_ok();
+        if !(is_local || has_instances || kept_after_failure) {
+            continue;
+        }
+        backend::local::check_no_links(&output_dir, &base_name.join(backend::local::MANIFEST_NAME))
+            .await
+            .with_context(|| format!("Can't use the folder module of input {input_name}"))?;
+        folder_modules.insert(input_name);
+    }
 
     clean_local_folders(
         &config,
@@ -228,7 +230,8 @@ async fn sync_once(args: SyncArgs, mp: MultiProgress) -> anyhow::Result<()> {
                     codegen::Language::TypeScript => ("index.d.ts", codegen::TYPESCRIPT_HEADER),
                 };
                 backend::local::write_generated(
-                    &output_path.join(base_name),
+                    &output_path,
+                    base_name,
                     file,
                     header,
                     code.as_bytes(),

@@ -540,7 +540,7 @@ pub async fn write_manifest(
 
 /// Refuses a path in the folder that goes through a symbolic link or a
 /// junction, or is one, as writing there could reach outside the folder.
-async fn check_no_links(folder: &Path, path: &RelativePath) -> anyhow::Result<()> {
+pub async fn check_no_links(folder: &Path, path: &RelativePath) -> anyhow::Result<()> {
     let mut current = folder.to_path_buf();
     for name in path.iter() {
         current.push(name);
@@ -699,18 +699,21 @@ async fn delete_files(folder: &Path, files: &[&RelativePathBuf]) -> anyhow::Resu
     Ok(())
 }
 
-/// Writes generated code to `name` in the folder. It refuses to replace a file
-/// that doesn't start with `header`, as Asphalt didn't write that.
+/// Writes generated code to `name` in the folder module `base_name` of
+/// `output_dir`. It refuses a link anywhere from `output_dir` down, and to
+/// replace a file that doesn't start with `header`, as Asphalt didn't write
+/// that.
 pub async fn write_generated(
-    folder: &Path,
+    output_dir: &Path,
+    base_name: &str,
     name: &str,
     header: &str,
     data: &[u8],
 ) -> anyhow::Result<()> {
-    let canonical_folder = fs::canonicalize(folder).await?;
-    let path = RelativePath::new(name);
-    check_no_links(folder, path).await?;
-    let target = path.to_logical_path(folder);
+    check_no_links(output_dir, &RelativePath::new(base_name).join(name)).await?;
+    let folder = output_dir.join(base_name);
+    let canonical_folder = fs::canonicalize(&folder).await?;
+    let target = RelativePath::new(name).to_logical_path(&folder);
     if let Ok(existing) = fs::read(&target).await
         && !existing.starts_with(header.as_bytes())
     {
