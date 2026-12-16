@@ -162,10 +162,10 @@ dependencies = [
  "indicatif",
  "indicatif-log-bridge",
  "insta",
- "keyframe-fbx",
  "log",
  "notify-debouncer-mini",
  "predicates",
+ "rbx-fbx",
  "rbx_binary",
  "rbx_xml",
  "relative-path",
@@ -1549,21 +1549,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "keyframe-fbx"
-version = "0.1.0"
-source = "git+https://github.com/two-percent-rbx/keyframe-fbx?rev=5f6eb36fb88eb8d3500dbc002a0a8eb1a5e45d56#5f6eb36fb88eb8d3500dbc002a0a8eb1a5e45d56"
-dependencies = [
- "anyhow",
- "flate2",
- "log",
- "rbx_binary",
- "rbx_dom_weak",
- "rbx_reflection",
- "rbx_reflection_database",
- "rbx_xml",
-]
-
-[[package]]
 name = "kqueue"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2335,6 +2320,21 @@ checksum = "22e18b0f0062d30d4230b2e85ff77fdfe4326feb054b9783a3460d8435c8ab91"
 dependencies = [
  "crossbeam-deque",
  "crossbeam-utils",
+]
+
+[[package]]
+name = "rbx-fbx"
+version = "0.1.0"
+source = "git+https://github.com/two-percent-rbx/rbx-fbx?rev=9b9457f458742c18fc84170b97da25503b3ae1c7#9b9457f458742c18fc84170b97da25503b3ae1c7"
+dependencies = [
+ "anyhow",
+ "flate2",
+ "log",
+ "rbx_binary",
+ "rbx_dom_weak",
+ "rbx_reflection",
+ "rbx_reflection_database",
+ "rbx_xml",
 ]
 
 [[package]]

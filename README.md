@@ -198,7 +198,7 @@ output_path = "src/shared"
 fbx_animations = "assets/animations/**/*.fbx"
 ```
 
-The conversion is done by the [keyframe-fbx](https://github.com/two-percent-rbx/keyframe-fbx) crate. Its [`docs/conversion.md`](https://github.com/two-percent-rbx/keyframe-fbx/blob/main/docs/conversion.md) is the spec: how the bones must be built, that frame 0 is the rest, which bones are animated, how keys are fitted, the clip settings read from custom properties (`roblox_looped`, `roblox_priority`, `roblox_held`, `roblox_nlerp`), and what is an error.
+The conversion is done by the [rbx-fbx](https://github.com/two-percent-rbx/rbx-fbx) crate. Its [`docs/conversion.md`](https://github.com/two-percent-rbx/rbx-fbx/blob/main/docs/conversion.md) is the spec: how the bones must be built, that frame 0 is the rest, which bones are animated, how keys are fitted, the clip settings read from custom properties (`roblox_looped`, `roblox_priority`, `roblox_held`, `roblox_nlerp`), and what is an error.
 
 The lockfile keys an FBX animation by the KeyframeSequence it converts to, not by the FBX, so a change in how it converts uploads it again. The conversion gives the same bytes every time.
 

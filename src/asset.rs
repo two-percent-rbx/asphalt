@@ -7,7 +7,7 @@ use crate::{
 use anyhow::Context;
 use bytes::Bytes;
 use image::DynamicImage;
-use keyframe_fbx::fbx_to_keyframe_sequence;
+use rbx_fbx::fbx_to_keyframe_sequence;
 use relative_path::RelativePathBuf;
 use resvg::usvg::fontdb::{self};
 use serde::Serialize;
