@@ -238,8 +238,8 @@ fn generate_luau(name: &str, node: &Node, local_root: Option<&str>) -> String {
     } else {
         ""
     };
-    // The folder is found on the first call, so outside Studio a module whose
-    // instances were all uploaded never waits for it.
+    // find looks for the folder on each call, not when the module loads, so
+    // outside Studio a module whose instances were all uploaded never waits.
     let find = match local_root.filter(|_| has_instance(node)) {
         Some(local_root) => format!(
             "local function find(path: {{ string }}): Instance\n\tlocal instance: Instance = {local_root}\n\tfor _, name in path do\n\t\tinstance = instance:WaitForChild(name)\n\tend\n\treturn instance\nend\n\n"
