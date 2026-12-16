@@ -86,7 +86,7 @@ pub struct Input {
     /// The directory path to output the generated code
     pub output_path: PathBuf,
 
-    /// The basename of the file to output the generated code
+    /// The basename of the file to output the generated code. `asphalt sync local` writes a folder module of this name instead, with the generated code as its `init.luau` and the animations and models as `.rbxm` files in it, mirroring their paths in the input. Asphalt lists the files it writes there in `.asphalt-local`, and deletes only those that no longer match an input file. It can't overlap any input's `path`, another input's folder, or hold an `output_path`
     pub output_basename: Option<String>,
 
     /// Enable alpha bleeding images. Keep in mind that changing this setting won't invalidate your lockfile or reupload your images
@@ -97,9 +97,6 @@ pub struct Input {
     #[schemars(with = "Option<String>")]
     pub fbx_animations: Option<Glob>,
 
-    /// The directory that `asphalt sync local` writes this input's animations and models to, as .rbxm files. Defaults to a folder named `<input name>_local` in `output_path`. Asphalt lists the files it writes there in `.asphalt-local`, and deletes only those that no longer match an input file. It can't overlap any input's `path`, another input's `local_path`, or hold an `output_path`
-    pub local_path: Option<PathBuf>,
-
     /// A map of paths relative to the input path to existing assets on Roblox
     #[serde(default)]
     #[schemars(with = "HashMap<PathBuf, WebAsset>")]
@@ -107,14 +104,12 @@ pub struct Input {
 }
 
 impl Input {
-    /// Where `sync local` writes this input's instance files, relative to the project directory.
-    pub fn local_path(&self, input_name: &str) -> PathBuf {
-        self.local_path
-            .clone()
-            .unwrap_or_else(|| self.output_path.join(format!("{input_name}_local")))
+    /// The folder module `sync local` writes this input to, relative to the project directory.
+    pub fn module_folder(&self, input_name: &str) -> PathBuf {
+        self.output_path.join(self.output_basename(input_name))
     }
 
-    /// The basename of the generated code files.
+    /// The basename of the generated code files, and of the folder module `sync local` writes.
     pub fn output_basename<'a>(&'a self, input_name: &'a str) -> &'a str {
         self.output_basename.as_deref().unwrap_or(input_name)
     }

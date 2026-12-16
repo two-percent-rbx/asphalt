@@ -41,7 +41,7 @@ struct RawManifest {
 }
 
 /// Writes each input's animations and models as `.rbxm` files to the input's
-/// local folder, and every other asset to Studio's content folder when it's
+/// folder module, and every other asset to Studio's content folder when it's
 /// found. Without it, those keep the ids in the lockfile.
 pub struct Local {
     folders: HashMap<String, LocalFolder>,
@@ -65,22 +65,22 @@ impl Local {
                 name,
                 prefix: input.include.get_prefix(),
                 output_path: &input.output_path,
-                local_path: input.local_path(name),
+                folder: input.module_folder(name),
             })
             .collect();
         check_local_paths(&inputs)?;
 
         let mut folders = HashMap::new();
         for input in &inputs {
-            let path = config.project_dir.join(&input.local_path);
+            let path = config.project_dir.join(&input.folder);
             info!(
-                "Input {} writes its instances to: {}",
+                "Input {} writes its module to: {}",
                 input.name,
                 path.display()
             );
             let listed = claim_folder(&path, FileKind::Instance)
                 .await
-                .with_context(|| format!("Can't use the local_path of input {}", input.name))?;
+                .with_context(|| format!("Can't use the folder module of input {}", input.name))?;
             let canonical_path = fs::canonicalize(&path).await?;
             folders.insert(
                 input.name.to_string(),
@@ -121,7 +121,7 @@ impl Local {
         let folder = self
             .folders
             .get(input_name)
-            .context("Failed to find the input's local folder")?;
+            .context("Failed to find the input's folder module")?;
 
         let name = asset
             .path
@@ -134,6 +134,12 @@ impl Local {
             tokio::task::spawn_blocking(move || instance_file(&data, is_xml, &name)).await??;
 
         let path = asset.path.with_extension("rbxm");
+        if path.as_str().eq_ignore_ascii_case("init.rbxm") {
+            bail!(
+                "{} would be written beside init.luau as init.rbxm",
+                asset.path
+            );
+        }
 
         let mut listed = folder.listed.lock().await;
         write_listed(
@@ -185,32 +191,32 @@ struct InputPaths<'a> {
     name: &'a str,
     prefix: PathBuf,
     output_path: &'a Path,
-    local_path: PathBuf,
+    folder: PathBuf,
 }
 
-/// Each local folder must hold only what Asphalt writes there, and nothing it
+/// Each folder module must hold only what Asphalt writes there, and nothing it
 /// writes there may be read as an input. Paths are compared ignoring case, as
 /// Windows and macOS do.
 fn check_local_paths(inputs: &[InputPaths]) -> anyhow::Result<()> {
     for input in inputs {
         let name = input.name;
-        let context = || format!("Bad local_path for input {name}");
+        let context = || format!("Bad folder module for input {name}");
 
-        if input.local_path.is_absolute() {
+        if input.folder.is_absolute() {
             bail!(
                 "{}: it must be relative to the project directory",
                 context()
             );
         }
-        let local_path = folded(&input.local_path).with_context(context)?;
-        if local_path.as_str().is_empty() {
+        let folder = folded(&input.folder).with_context(context)?;
+        if folder.as_str().is_empty() {
             bail!("{}: it can't be the project directory", context());
         }
 
         for other in inputs {
             let other_name = other.name;
 
-            if folded(other.output_path)?.starts_with(&local_path) {
+            if folded(other.output_path)?.starts_with(&folder) {
                 bail!(
                     "{}: it can't be the output_path of input {other_name}, or hold it",
                     context()
@@ -218,7 +224,7 @@ fn check_local_paths(inputs: &[InputPaths]) -> anyhow::Result<()> {
             }
 
             let prefix = folded(&other.prefix)?;
-            if prefix.starts_with(&local_path) || local_path.starts_with(&prefix) {
+            if prefix.starts_with(&folder) || folder.starts_with(&prefix) {
                 bail!(
                     "{}: it can't overlap the path of input {other_name}",
                     context()
@@ -228,12 +234,10 @@ fn check_local_paths(inputs: &[InputPaths]) -> anyhow::Result<()> {
             if other.name == name {
                 continue;
             }
-            let other_local_path = folded(&other.local_path)?;
-            if other_local_path.starts_with(&local_path)
-                || local_path.starts_with(&other_local_path)
-            {
+            let other_folder = folded(&other.folder)?;
+            if other_folder.starts_with(&folder) || folder.starts_with(&other_folder) {
                 bail!(
-                    "{}: it can't overlap the local_path of input {other_name}",
+                    "{}: it can't overlap the folder module of input {other_name}, so each input needs its own output_path and output_basename",
                     context()
                 );
             }
@@ -485,9 +489,16 @@ pub async fn clean(
         return write_manifest(folder, &files).await;
     }
 
+    delete_files(folder, &stale).await?;
+    write_manifest(folder, &files).await
+}
+
+/// Deletes the files, and the directories that leaves empty. Nothing is
+/// deleted unless every file resolves to a path inside the folder.
+async fn delete_files(folder: &Path, files: &[&RelativePathBuf]) -> anyhow::Result<()> {
     let canonical_folder = fs::canonicalize(folder).await?;
     let mut deletions = Vec::new();
-    for path in &stale {
+    for path in files {
         if let Some(target) =
             resolve_inside(&canonical_folder, &path.to_logical_path(folder)).await?
         {
@@ -503,8 +514,113 @@ pub async fn clean(
         fs::remove_file(&target).await?;
         remove_empty_parents(&canonical_folder, folder, path).await?;
     }
+    Ok(())
+}
 
-    write_manifest(folder, &files).await
+/// Writes generated code to `name` in the folder. It refuses to replace a file
+/// that doesn't start with `header`, as Asphalt didn't write that.
+pub async fn write_generated(
+    folder: &Path,
+    name: &str,
+    header: &str,
+    data: &[u8],
+) -> anyhow::Result<()> {
+    let canonical_folder = fs::canonicalize(folder).await?;
+    let path = RelativePath::new(name);
+    check_no_links(folder, path).await?;
+    let target = path.to_logical_path(folder);
+    if let Ok(existing) = fs::read(&target).await
+        && !existing.starts_with(header.as_bytes())
+    {
+        bail!(
+            "{} is in the way: Asphalt didn't write it, so it won't overwrite it",
+            target.display()
+        );
+    }
+    let target = create_parent_inside(&canonical_folder, &target).await?;
+    write_if_changed(&target, data).await
+}
+
+/// Deletes the file `name` in `dir` if it starts with `header`, so Asphalt
+/// wrote it. Returns the path of a file that's there but isn't Asphalt's,
+/// which it leaves alone.
+pub async fn remove_generated(
+    dir: &Path,
+    name: &str,
+    header: &str,
+) -> anyhow::Result<Option<PathBuf>> {
+    check_no_links(dir, RelativePath::new(name)).await?;
+    let path = dir.join(name);
+    match fs::symlink_metadata(&path).await {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => return Ok(Some(path)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    }
+
+    if fs::read(&path).await?.starts_with(header.as_bytes()) {
+        info!("Deleting stale file: {}", path.display());
+        fs::remove_file(&path).await?;
+        Ok(None)
+    } else {
+        Ok(Some(path))
+    }
+}
+
+/// Deletes the folder module `name` in `dir`, as far as Asphalt wrote it: the
+/// files its manifest lists, the manifest, and the generated code in it. The
+/// folder goes too when that leaves it empty; otherwise it's kept, and the
+/// files left in it are warned about.
+pub async fn remove_folder_module(dir: &Path, name: &str) -> anyhow::Result<()> {
+    check_no_links(dir, RelativePath::new(name)).await?;
+    let folder = dir.join(name);
+    match fs::symlink_metadata(&folder).await {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => return Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.into()),
+    }
+
+    let mut left = Vec::new();
+
+    if let Some(listed) = read_manifest(&folder, FileKind::Instance).await? {
+        let listed: Vec<&RelativePathBuf> = listed.iter().collect();
+        delete_files(&folder, &listed).await?;
+        let manifest = RelativePath::new(MANIFEST_NAME);
+        check_no_links(&folder, manifest).await?;
+        fs::remove_file(manifest.to_logical_path(&folder)).await?;
+    }
+    for (name, header) in [
+        ("init.luau", crate::sync::codegen::LUAU_HEADER),
+        ("index.d.ts", crate::sync::codegen::TYPESCRIPT_HEADER),
+    ] {
+        left.extend(remove_generated(&folder, name, header).await?);
+    }
+
+    let is_empty = fs::read_dir(&folder).await?.next_entry().await?.is_none();
+    if is_empty {
+        fs::remove_dir(&folder).await?;
+        return Ok(());
+    }
+
+    left.extend(
+        WalkDir::new(&folder)
+            .into_iter()
+            .filter_map(Result::ok)
+            .filter(|entry| !entry.file_type().is_dir())
+            .map(|entry| entry.into_path()),
+    );
+    left.sort();
+    left.dedup();
+    warn!(
+        "{} still holds files Asphalt didn't write, so the folder is left in place and Rojo will see it as well as the generated file: {}",
+        folder.display(),
+        left.iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    Ok(())
 }
 
 /// The path of an existing file once links are followed, as long as it's
@@ -564,27 +680,27 @@ mod tests {
     use super::{FileKind, InputPaths, check_local_paths, manifest_entry};
     use std::path::{Path, PathBuf};
 
-    fn input<'a>(name: &'a str, prefix: &str, local_path: &str) -> InputPaths<'a> {
+    fn input<'a>(name: &'a str, prefix: &str, folder: &str) -> InputPaths<'a> {
         InputPaths {
             name,
             prefix: PathBuf::from(prefix),
             output_path: Path::new("src/shared"),
-            local_path: PathBuf::from(local_path),
+            folder: PathBuf::from(folder),
         }
     }
 
-    fn check(local_path: &str) -> anyhow::Result<()> {
-        check_local_paths(&[input("assets", "assets", local_path)])
+    fn check(folder: &str) -> anyhow::Result<()> {
+        check_local_paths(&[input("assets", "assets", folder)])
     }
 
     #[test]
-    fn local_path_beside_the_output() {
-        assert!(check("src/shared/assets_local").is_ok());
+    fn folder_beside_the_generated_code() {
+        assert!(check("src/shared/assets").is_ok());
         assert!(check("src/local").is_ok());
     }
 
     #[test]
-    fn local_path_must_hold_only_its_own_files() {
+    fn folder_must_hold_only_its_own_files() {
         assert!(check(".").is_err());
         assert!(check("src").is_err());
         assert!(check("src/shared").is_err());
@@ -596,19 +712,19 @@ mod tests {
     }
 
     #[test]
-    fn local_path_cannot_overlap_another_input() {
-        let check_pair = |local_path: &str, other_prefix: &str, other_local_path: &str| {
+    fn folder_cannot_overlap_another_input() {
+        let check_pair = |folder: &str, other_prefix: &str, other_folder: &str| {
             check_local_paths(&[
-                input("a", "assets", local_path),
-                input("b", other_prefix, other_local_path),
+                input("a", "assets", folder),
+                input("b", other_prefix, other_folder),
             ])
         };
 
-        assert!(check_pair("src/shared/a_local", "models", "src/shared/b_local").is_ok());
-        assert!(check_pair("models/generated", "models", "src/shared/b_local").is_err());
-        assert!(check_pair("src/shared/local", "models", "src/shared/local").is_err());
-        assert!(check_pair("src/shared/local", "models", "src/shared/local/b").is_err());
-        assert!(check_pair("src/shared/Local", "models", "src/shared/local").is_err());
+        assert!(check_pair("src/shared/a", "models", "src/shared/b").is_ok());
+        assert!(check_pair("models/generated", "models", "src/shared/b").is_err());
+        assert!(check_pair("src/shared/a", "models", "src/shared/a").is_err());
+        assert!(check_pair("src/shared/a", "models", "src/shared/a/b").is_err());
+        assert!(check_pair("src/shared/A", "models", "src/shared/a").is_err());
     }
 
     #[test]
