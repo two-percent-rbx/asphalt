@@ -1952,3 +1952,193 @@ fn local_without_the_content_folder_leaves_a_model_out() {
         .child("output/assets/models/watch.rbxm")
         .assert(predicate::path::missing());
 }
+
+fn lockfile_entry(project: &Project, source: &ChildPath) -> toml::Value {
+    let lockfile: toml::Table =
+        toml::from_str(&fs::read_to_string(project.dir.child("asphalt.lock.toml")).unwrap())
+            .unwrap();
+    lockfile["inputs"]["assets"][&hash(source)].clone()
+}
+
+fn vector3(part: &rbx_dom_weak::Instance, property: &str) -> [f32; 3] {
+    match part.properties.get(&property.into()) {
+        Some(rbx_dom_weak::types::Variant::Vector3(value)) => [value.x, value.y, value.z],
+        other => panic!("{} has no {property}: {other:?}", part.name),
+    }
+}
+
+#[test]
+fn cloud_builds_a_model_with_the_meshes_roblox_made() {
+    let project = Project::new();
+    project.write_config(local_config());
+    let source = project.add_file_at("input/models/watch.fbx", "fbx/rigged_watch.fbx");
+    project.add_file_at("input/animations/prime.fbx", "fbx/prime.fbx");
+
+    cloud_sync(&project)
+        .success()
+        .stderr(contains("Downloading what Roblox made of models/watch.fbx"));
+
+    project
+        .dir
+        .child("output/assets.luau")
+        .assert(predicate::path::missing());
+    project
+        .dir
+        .child("output/assets/init.luau")
+        .assert(contains("[\"models/watch.fbx\"] = models.watch :: Model,"))
+        .assert(contains("[\"animations/prime.fbx\"] = \"rbxassetid://"));
+    project
+        .dir
+        .child("output/assets/animations")
+        .assert(predicate::path::missing());
+
+    let model_file = project.dir.child("output/assets/models/watch.rbxm");
+    assert_eq!(read_root(&model_file), ("Model".into(), "watch".into()));
+    let dom = read_model(&model_file);
+    let parts: Vec<_> = instances_of(&dom, "MeshPart").collect();
+    assert!(!parts.is_empty());
+    assert!(instances_of(&dom, "Motor6D").next().is_some());
+
+    let entry = lockfile_entry(&project, &source);
+    let cached = entry["parts"].as_table().unwrap();
+    assert_eq!(cached.len(), parts.len());
+    for part in parts {
+        let uri = mesh_uri(part);
+        assert!(
+            uri.starts_with("rbxassetid://"),
+            "{} reads {uri}",
+            part.name
+        );
+        let size = vector3(part, "Size");
+        let initial_size = vector3(part, "InitialSize");
+        for axis in 0..3 {
+            assert!((initial_size[axis] - size[axis] * 100.0).abs() < 1e-3);
+        }
+        assert_eq!(cached[&part.name]["mesh_id"].as_str(), Some(uri.as_str()));
+    }
+}
+
+#[test]
+fn cloud_reads_what_roblox_made_from_the_lockfile() {
+    let project = Project::new();
+    project.write_config(local_config());
+    project.add_file_at("input/models/watch.fbx", "fbx/rigged_watch.fbx");
+
+    cloud_sync(&project)
+        .success()
+        .stderr(contains("Downloading"));
+    let first = fs::read(project.dir.child("output/assets/models/watch.rbxm")).unwrap();
+
+    cloud_sync(&project)
+        .success()
+        .stderr(contains("Downloading").not());
+    let second = fs::read(project.dir.child("output/assets/models/watch.rbxm")).unwrap();
+    assert!(first == second);
+}
+
+#[test]
+fn local_without_the_content_folder_uses_the_meshes_roblox_made() {
+    let project = Project::new();
+    project.write_config(local_config());
+    project.add_file_at("input/models/watch.fbx", "fbx/rigged_watch.fbx");
+
+    cloud_sync(&project).success();
+    let cloud = fs::read(project.dir.child("output/assets/models/watch.rbxm")).unwrap();
+
+    project
+        .run()
+        .env(
+            "ASPHALT_CONTENT_PATH",
+            project.content.path().join("missing"),
+        )
+        .args(["sync", "local"])
+        .assert()
+        .success();
+    let local = fs::read(project.dir.child("output/assets/models/watch.rbxm")).unwrap();
+    assert!(cloud == local);
+
+    project.run().args(["sync", "local"]).assert().success();
+    let dom = read_model(&project.dir.child("output/assets/models/watch.rbxm"));
+    for part in instances_of(&dom, "MeshPart") {
+        assert!(mesh_uri(part).starts_with("rbxasset://.asphalt-"));
+    }
+}
+
+#[test]
+fn cloud_deletes_the_folder_module_of_a_removed_model() {
+    let project = Project::new();
+    project.write_config(local_config());
+    let model = project.add_file_at("input/models/watch.fbx", "fbx/rigged_watch.fbx");
+    project.add_file_at("input/images/icon.png", "test1.png");
+
+    cloud_sync(&project).success();
+    project
+        .dir
+        .child("output/assets/models/watch.rbxm")
+        .assert(predicate::path::exists());
+
+    fs::remove_file(model.path()).unwrap();
+    cloud_sync(&project).success();
+
+    project
+        .dir
+        .child("output/assets")
+        .assert(predicate::path::missing());
+    project
+        .dir
+        .child("output/assets.luau")
+        .assert(contains("[\"images/icon.png\"] = \"rbxassetid://"));
+}
+
+#[test]
+fn dry_run_lists_models_without_downloading() {
+    let project = Project::new();
+    project.write_config(local_config());
+    project.add_file_at("input/models/watch.fbx", "fbx/rigged_watch.fbx");
+
+    project
+        .run()
+        .args(["sync", "cloud", "--dry-run"])
+        .assert()
+        .failure()
+        .stderr(contains(
+            "Dry run: model models/watch.fbx would be uploaded",
+        ))
+        .stderr(contains("Downloading").not());
+
+    cloud_sync(&project).success();
+
+    project
+        .run()
+        .args(["sync", "cloud", "--dry-run"])
+        .assert()
+        .success()
+        .stderr(contains("Dry run: model models/watch.fbx is uploaded as"))
+        .stderr(contains(
+            "with what Roblox made of its parts in the lockfile",
+        ))
+        .stderr(contains("Downloading").not());
+}
+
+#[test]
+fn cloud_keeps_the_upload_of_a_model_it_could_not_write() {
+    let project = Project::new();
+    let mut config = local_config();
+    config["inputs"]["assets"]
+        .as_table_mut()
+        .unwrap()
+        .insert("output_basename".into(), "init".into());
+    project.write_config(config);
+    let source = project.add_file_at("input/models/watch.fbx", "fbx/rigged_watch.fbx");
+
+    cloud_sync(&project)
+        .failure()
+        .stderr(contains("but its model couldn't be built"))
+        .stderr(contains("the output_basename can't be init"));
+
+    let entry = lockfile_entry(&project, &source);
+    assert_eq!(
+        entry["asset_id"].as_integer(),
+        Some(hash_as_asset_id(&source))
+    );
+}

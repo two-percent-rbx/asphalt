@@ -154,7 +154,7 @@ output_path = "src/shared"
 - 	`bleed`: boolean (optional)
 	- 	Whether to alpha bleed images. Defaults to `true`. Keep in mind that changing this setting won't invalidate your lockfile or reupload your images.
 -	`fbx_animations`: glob (optional)
-	-	A glob pattern, matched like `path`, for the FBX files in this input that are animations. Asphalt converts each into a KeyframeSequence and uploads it as an animation. See [FBX animations](#fbx-animations). Other FBX files upload as models.
+	-	A glob pattern, matched like `path`, for the FBX files in this input that are animations. Asphalt converts each into a KeyframeSequence and uploads it as an animation. See [FBX animations](#fbx-animations). Other FBX files are built into models. See [FBX models](#fbx-models).
 
 #### WebAsset
 
@@ -186,6 +186,8 @@ Make sure that you select an appropriate IP and that your API key is under the C
 	- Roblox does not offer control over the import settings through the web API. As such, this is not a route most should take. You should instead use the [3D Importer](https://create.roblox.com/docs/art/modeling/3d-importer) to upload these assets, then either sync them with Rojo or save them as Roblox model files.
 - FBX animations (.fbx), in an input's `fbx_animations`
 	- Converted into KeyframeSequences. See [FBX animations](#fbx-animations).
+- FBX models (.fbx), outside an input's `fbx_animations`
+	- Built into Model instances of MeshParts and joints. See [FBX models](#fbx-models).
 
 ## FBX animations
 
@@ -202,6 +204,16 @@ The conversion is done by the [rbx-fbx](https://github.com/two-percent-rbx/rbx-f
 
 The lockfile keys an FBX animation by the KeyframeSequence it converts to, not by the FBX, so a change in how it converts uploads it again. The conversion gives the same bytes every time.
 
+## FBX models
+
+An FBX file outside an input's `fbx_animations` is built into a Model by [rbx-fbx](https://github.com/two-percent-rbx/rbx-fbx): a MeshPart for each mesh, a Motor6D for each bone that carries one, a Weld for each mesh hanging from another, an Attachment for each empty, and custom properties as properties and attributes. Its [`docs/conversion.md`](https://github.com/two-percent-rbx/rbx-fbx/blob/main/docs/conversion.md) (Models) is the spec. The model is named after its file and written as `<stem>.rbxm` in the input's folder module, as `local` writes any instance, so `assets/models/watch.fbx` is `models.watch :: Model` in the generated code. Both `local` and `cloud` write it, so the game reads the same Model either way.
+
+- `local` writes each part's mesh, as a version 2.00 `.mesh` file named by its hash, into Studio's content folder, and the part's `MeshContent` is its `rbxasset://` path. The mesh files are cleaned up as the other content files are. Without the content folder, the parts take the meshes Roblox made of an upload, if the lockfile has them, and the model is otherwise left out.
+- `cloud` uploads the FBX as a Model, as before, and downloads what Roblox made of it from the asset delivery API, retrying for two minutes while moderation runs. The API key then needs legacy-asset manage, on top of what uploads need. Each part takes the `MeshId` and `InitialSize` of Roblox's MeshPart of the same name; the `InitialSize` is in the FBX's units, as Roblox keeps them. The lockfile keeps those under the FBX's entry, `parts`, so a sync doesn't download them again. Roblox's import may turn a mesh where rbx-fbx doesn't: a part turned in one model and not the other is warned about by name. An FBX whose model can't be written after its upload still has its id kept in the lockfile.
+- `cloud --dry-run` lists each FBX model and whether it would be uploaded or downloaded, without downloading.
+
+An FBX rbx-fbx can't build, such as a clip left out of `fbx_animations`, is warned about and keeps its uploaded id. `cloud` writes the folder module only for an input with FBX models, and the single file `<output_basename>.luau` otherwise.
+
 ## Local sync
 
 `asphalt sync local` lets a game use all its assets in Studio before they're uploaded. It needs no API key, uploads nothing and doesn't change `asphalt.lock.toml`.
@@ -217,7 +229,7 @@ src/shared/assets/models/hero.rbxm
 src/shared/assets/.asphalt-local
 ```
 
-Rojo turns that into one ModuleScript `assets` with `animations/run` and `models/hero` under it, and `require("./assets")` from a sibling reads it as before. `cloud` still writes a single file, `<output_basename>.luau`, so the two layouts can't both exist, as Rojo would see two instances named `assets`: `local` deletes a `<output_basename>.luau` and `<output_basename>.d.ts` that Asphalt generated, and `cloud` deletes the folder module as far as Asphalt wrote it, which is the files in `.asphalt-local`, the manifest, `init.luau` and `index.d.ts`, then the folders that leaves empty. Asphalt knows its generated files by their first line. A file it didn't write is never deleted or overwritten: it's left in place with a warning, and so is a folder module that still holds one.
+Rojo turns that into one ModuleScript `assets` with `animations/run` and `models/hero` under it, and `require("./assets")` from a sibling reads it as before. `cloud` writes a single file, `<output_basename>.luau`, unless the input has [FBX models](#fbx-models), so the two layouts can't both exist, as Rojo would see two instances named `assets`: `local` deletes a `<output_basename>.luau` and `<output_basename>.d.ts` that Asphalt generated, and `cloud` deletes the folder module as far as Asphalt wrote it, which is the files in `.asphalt-local`, the manifest, `init.luau` and `index.d.ts`, then the folders that leaves empty. Asphalt knows its generated files by their first line. A file it didn't write is never deleted or overwritten: it's left in place with a warning, and so is a folder module that still holds one.
 
 Asphalt lists the instance files it writes in the folder's `.asphalt-local`, a JSON file with no extension, so Rojo doesn't sync it into the game. Each file is listed before it's written, so the files of a sync that stops part way, on an error or Ctrl+C, are still Asphalt's. A listed file whose input file is gone is deleted, along with the folders that leaves empty. Files it didn't write are never deleted or overwritten: it refuses to replace one that's in the way (an `init.luau` that isn't generated code too), and refuses a folder that holds `.rbxm` files but no `.asphalt-local`, so choose another `output_basename` if one is taken. `output_basename` can't be `init`, as the folder `init` isn't the module of its `output_path`. Asphalt deletes a stale `<output_basename>.luau` it generated as soon as it has claimed the folder, so Rojo never sees both when a sync stops early. Nothing outside the folder is written or deleted: a `.asphalt-local` that lists anything but plain `/`-separated paths to `.rbxm` files inside the folder is refused whole, as a corrupt one is, and Asphalt won't write or delete through a symbolic link or junction in the folder, or write or delete a file whose real path is outside it.
 

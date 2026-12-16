@@ -106,14 +106,14 @@
           "default": true
         },
         "fbx_animations": {
-          "description": "A glob pattern, like `path`, for the FBX files in this input that are animations. They're converted into KeyframeSequences and uploaded as animations. Other FBX files upload as models",
+          "description": "A glob pattern, like `path`, for the FBX files in this input that are animations. They're converted into KeyframeSequences and uploaded as animations. Other FBX files are built into Model instances, written to the folder module by both `sync local` and `sync cloud`",
           "type": [
             "string",
             "null"
           ]
         },
         "output_basename": {
-          "description": "The basename of the file to output the generated code. `asphalt sync local` writes a folder module of this name instead, with the generated code as its `init.luau` and the animations and models as `.rbxm` files in it, mirroring their paths in the input. Asphalt lists the files it writes there in `.asphalt-local`, and deletes only those that no longer match an input file. It can't overlap any input's `path`, another input's folder, or hold an `output_path`",
+          "description": "The basename of the file to output the generated code. `asphalt sync local`, and `asphalt sync cloud` for an input with FBX models, write a folder module of this name instead, with the generated code as its `init.luau` and the animations and models as `.rbxm` files in it, mirroring their paths in the input. Asphalt lists the files it writes there in `.asphalt-local`, and deletes only those that no longer match an input file. It can't overlap any input's `path`, another input's folder, or hold an `output_path`",
           "type": [
             "string",
             "null"

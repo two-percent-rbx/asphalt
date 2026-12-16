@@ -86,14 +86,14 @@ pub struct Input {
     /// The directory path to output the generated code
     pub output_path: PathBuf,
 
-    /// The basename of the file to output the generated code. `asphalt sync local` writes a folder module of this name instead, with the generated code as its `init.luau` and the animations and models as `.rbxm` files in it, mirroring their paths in the input. Asphalt lists the files it writes there in `.asphalt-local`, and deletes only those that no longer match an input file. It can't overlap any input's `path`, another input's folder, or hold an `output_path`
+    /// The basename of the file to output the generated code. `asphalt sync local`, and `asphalt sync cloud` for an input with FBX models, write a folder module of this name instead, with the generated code as its `init.luau` and the animations and models as `.rbxm` files in it, mirroring their paths in the input. Asphalt lists the files it writes there in `.asphalt-local`, and deletes only those that no longer match an input file. It can't overlap any input's `path`, another input's folder, or hold an `output_path`
     pub output_basename: Option<String>,
 
     /// Enable alpha bleeding images. Keep in mind that changing this setting won't invalidate your lockfile or reupload your images
     #[serde(default = "default_true")]
     pub bleed: bool,
 
-    /// A glob pattern, like `path`, for the FBX files in this input that are animations. They're converted into KeyframeSequences and uploaded as animations. Other FBX files upload as models
+    /// A glob pattern, like `path`, for the FBX files in this input that are animations. They're converted into KeyframeSequences and uploaded as animations. Other FBX files are built into Model instances, written to the folder module by both `sync local` and `sync cloud`
     #[schemars(with = "Option<String>")]
     pub fbx_animations: Option<Glob>,
 

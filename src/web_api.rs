@@ -3,6 +3,7 @@ use crate::{
     config,
 };
 use anyhow::{Context, bail};
+use bytes::Bytes;
 use log::{debug, warn};
 use reqwest::{RequestBuilder, Response, StatusCode, multipart};
 use serde::{Deserialize, Serialize};
@@ -18,7 +19,12 @@ const RATELIMIT_RESET_HEADER: &str = "x-ratelimit-reset";
 
 const UPLOAD_URL: &str = "https://apis.roblox.com/assets/v1/assets";
 const OPERATION_URL: &str = "https://apis.roblox.com/assets/v1/operations";
+const DELIVERY_URL: &str = "https://apis.roblox.com/asset-delivery-api/v1/assetId";
 const ASSET_DESCRIPTION: &str = "Uploaded by Asphalt";
+/// How long to wait between tries to download a new asset, which can't be
+/// downloaded until moderation has passed it
+const DOWNLOAD_INTERVAL: Duration = Duration::from_secs(1);
+const DOWNLOAD_TRIES: u32 = 120;
 const MAX_DISPLAY_NAME_LENGTH: usize = 50;
 
 pub struct WebApiClient {
@@ -99,6 +105,59 @@ impl WebApiClient {
         Ok(id)
     }
 
+    /// Downloads an asset's file, such as the model Roblox made of an uploaded
+    /// FBX. The key needs legacy-asset manage, on top of what uploads need.
+    pub async fn download(&self, asset_id: u64) -> anyhow::Result<Bytes> {
+        for _ in 0..DOWNLOAD_TRIES {
+            self.wait_for_rate_limit().await;
+            let res = self
+                .inner
+                .get(format!("{DELIVERY_URL}/{asset_id}"))
+                .header("x-api-key", &self.api_key)
+                .send()
+                .await?;
+            let status = res.status();
+
+            if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+                let body = res.text().await?;
+                bail!("The API key can't download assets; give it legacy-asset manage ({body})");
+            }
+
+            if status == StatusCode::OK {
+                let delivery: Delivery = serde_json::from_str(&res.text().await?)
+                    .context("Failed to read the asset's delivery")?;
+                if let Some(location) = delivery.location {
+                    let file = self.inner.get(location).send().await?;
+                    if file.status().is_success() {
+                        return Ok(file.bytes().await?);
+                    }
+                    debug!("Asset {asset_id}'s file isn't there yet: {}", file.status());
+                }
+            } else {
+                debug!("Asset {asset_id} can't be downloaded yet: {status}");
+            }
+
+            tokio::time::sleep(DOWNLOAD_INTERVAL).await;
+        }
+
+        bail!(
+            "Asset {asset_id} couldn't be downloaded yet, probably as it's still in moderation; sync again later"
+        )
+    }
+
+    async fn wait_for_rate_limit(&self) {
+        let reset = self.rate_limit_reset.lock().await;
+        if let Some(reset_at) = *reset {
+            let now = Instant::now();
+            if reset_at > now {
+                let wait = reset_at - now;
+                drop(reset);
+                debug!("Waiting {:.2}ms for rate limit reset", wait.as_secs_f64());
+                tokio::time::sleep(wait).await;
+            }
+        }
+    }
+
     async fn poll_operation(&self, id: String, api_key: &str) -> anyhow::Result<u64> {
         let mut delay = Duration::from_secs(1);
         const MAX_POLLS: u32 = 10;
@@ -147,18 +206,7 @@ impl WebApiClient {
         let mut attempt = 0;
 
         loop {
-            {
-                let reset = self.rate_limit_reset.lock().await;
-                if let Some(reset_at) = *reset {
-                    let now = Instant::now();
-                    if reset_at > now {
-                        let wait = reset_at - now;
-                        drop(reset);
-                        debug!("Waiting {:.2}ms for rate limit reset", wait.as_secs_f64());
-                        tokio::time::sleep(wait).await;
-                    }
-                }
-            }
+            self.wait_for_rate_limit().await;
 
             let res = make_req(&self.inner).send().await?;
             let status = res.status();
@@ -254,6 +302,11 @@ struct Operation {
     done: bool,
     operation_id: String,
     response: Option<OperationResponse>,
+}
+
+#[derive(Deserialize)]
+struct Delivery {
+    location: Option<String>,
 }
 
 #[derive(Deserialize)]

@@ -36,13 +36,23 @@ impl TargetBackend {
         input_name: &str,
         asset: &Asset,
         lockfile_entry: Option<&LockfileEntry>,
-    ) -> anyhow::Result<Option<AssetRef>> {
+    ) -> anyhow::Result<(Option<AssetRef>, Option<LockfileEntry>)> {
         match self {
-            Self::Cloud(cloud_backend) => cloud_backend.sync(asset, lockfile_entry).await,
-            Self::Debug(debug_backend) => debug_backend.sync(asset, lockfile_entry).await,
-            Self::Local(local_backend) => {
-                local_backend.sync(input_name, asset, lockfile_entry).await
+            Self::Cloud(cloud_backend) => {
+                let synced = cloud_backend
+                    .sync(input_name, asset, lockfile_entry)
+                    .await?;
+                Ok((Some(synced.asset_ref), Some(synced.lockfile_entry)))
             }
+            Self::Debug(debug_backend) => {
+                Ok((debug_backend.sync(asset, lockfile_entry).await?, None))
+            }
+            Self::Local(local_backend) => Ok((
+                local_backend
+                    .sync(input_name, asset, lockfile_entry)
+                    .await?,
+                None,
+            )),
         }
     }
 }
@@ -58,8 +68,16 @@ enum Event {
         rel_path: RelativePathBuf,
         hash: Hash,
         asset_ref: Option<AssetRef>,
+        /// What the lockfile keeps of the asset, when it's more than the
+        /// asset_ref's id
+        lockfile_entry: Option<LockfileEntry>,
     },
-    Failed(PathBuf),
+    Failed {
+        path: PathBuf,
+        /// What the lockfile keeps of an asset that was uploaded before it
+        /// failed, with its input and hash
+        uploaded: Option<(String, Hash, LockfileEntry)>,
+    },
 }
 
 #[derive(Debug)]
@@ -117,7 +135,7 @@ async fn sync_once(args: SyncArgs, mp: MultiProgress) -> anyhow::Result<()> {
             };
             match &target {
                 SyncTarget::Cloud { dry_run: false } => {
-                    Some(TargetBackend::Cloud(backend::Cloud::new(params).await?))
+                    Some(TargetBackend::Cloud(backend::Cloud::new(params, &config)?))
                 }
                 SyncTarget::Cloud { dry_run: true } => None,
                 SyncTarget::Debug => Some(TargetBackend::Debug(backend::Debug::new(params).await?)),
@@ -148,24 +166,51 @@ async fn sync_once(args: SyncArgs, mp: MultiProgress) -> anyhow::Result<()> {
 
     let is_local = matches!(target, SyncTarget::Local { .. });
 
-    if is_local {
-        clean_local_folders(
-            &config,
-            content_path.as_deref(),
-            &results.input_sources,
-            results.any_failed,
-        )
-        .await?;
-    }
+    // Local writes every input as a folder module. Cloud writes one only for
+    // an input with instances, its models, or that had them before a failed
+    // sync, whose files are kept.
+    let folder_modules: HashSet<&str> = config
+        .inputs
+        .iter()
+        .filter(|(input_name, input)| {
+            let has_instances = results
+                .input_sources
+                .get(*input_name)
+                .is_some_and(|source| {
+                    source
+                        .values()
+                        .any(|asset_ref| matches!(asset_ref, AssetRef::Local(_)))
+                });
+            is_local
+                || has_instances
+                || (results.any_failed
+                    && config
+                        .project_dir
+                        .join(input.module_folder(input_name))
+                        .join(backend::local::MANIFEST_NAME)
+                        .is_file())
+        })
+        .map(|(input_name, _)| input_name.as_str())
+        .collect();
 
-    for (input_name, source) in results.input_sources {
+    clean_local_folders(
+        &config,
+        &folder_modules,
+        content_path.as_deref(),
+        &results.input_sources,
+        results.any_failed,
+    )
+    .await?;
+
+    for (input_name, source) in &results.input_sources {
         let input = config
             .inputs
-            .get(&input_name)
+            .get(input_name)
             .context("Failed to find input for codegen input")?;
 
         let output_path = config.project_dir.join(&input.output_path);
-        let base_name = input.output_basename(&input_name);
+        let base_name = input.output_basename(input_name);
+        let is_folder_module = folder_modules.contains(input_name.as_str());
 
         let mut langs_to_generate = vec![codegen::Language::Luau];
 
@@ -174,10 +219,10 @@ async fn sync_once(args: SyncArgs, mp: MultiProgress) -> anyhow::Result<()> {
         }
 
         for lang in langs_to_generate {
-            let node = codegen::create_node(&source, &config.codegen);
-            let code = codegen::generate_code(lang, &input_name, &node, is_local)?;
+            let node = codegen::create_node(source, &config.codegen);
+            let code = codegen::generate_code(lang, input_name, &node, is_folder_module)?;
 
-            if is_local {
+            if is_folder_module {
                 let (file, header) = match lang {
                     codegen::Language::Luau => ("init.luau", codegen::LUAU_HEADER),
                     codegen::Language::TypeScript => ("index.d.ts", codegen::TYPESCRIPT_HEADER),
@@ -202,7 +247,7 @@ async fn sync_once(args: SyncArgs, mp: MultiProgress) -> anyhow::Result<()> {
             }
         }
 
-        if !is_local {
+        if !is_folder_module {
             backend::local::remove_folder_module(&output_path, base_name).await?;
         }
     }
@@ -214,10 +259,11 @@ async fn sync_once(args: SyncArgs, mp: MultiProgress) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Deletes the instance files, and the files in Studio's content folder, that
-/// no input file wrote this run.
+/// Deletes the instance files of each folder module, and the files in Studio's
+/// content folder, that no input file wrote this run.
 async fn clean_local_folders(
     config: &Config,
+    folder_modules: &HashSet<&str>,
     content_path: Option<&std::path::Path>,
     input_sources: &HashMap<String, codegen::NodeSource>,
     any_failed: bool,
@@ -225,6 +271,9 @@ async fn clean_local_folders(
     let mut content_files = HashSet::<RelativePathBuf>::new();
 
     for (input_name, input) in &config.inputs {
+        if !folder_modules.contains(input_name.as_str()) {
+            continue;
+        }
         let mut written = HashMap::<&RelativePathBuf, &RelativePathBuf>::new();
 
         for (source_path, asset_ref) in input_sources.get(input_name).into_iter().flatten() {

@@ -5,11 +5,11 @@ use crate::{
     glob::Glob,
     hash::Hash,
     lockfile::Lockfile,
-    sync::TargetBackend,
+    sync::{TargetBackend, backend::Uploaded},
 };
 use anyhow::Context;
 use fs_err::tokio as fs;
-use log::{debug, warn};
+use log::{debug, info, warn};
 use relative_path::PathExt;
 use resvg::usvg::fontdb;
 use std::{
@@ -105,7 +105,18 @@ pub async fn walk(params: Params, config: &Config, tx: &UnboundedSender<super::E
 
                 if let Err(e) = process_entry(state.clone(), &path, &tx).await {
                     warn!("Failed to process file {}: {e:?}", path.display());
-                    tx.send(super::Event::Failed(path.clone())).unwrap();
+                    let uploaded = e.downcast_ref::<Uploaded>().map(|uploaded| {
+                        (
+                            state.input_name.clone(),
+                            uploaded.hash,
+                            uploaded.lockfile_entry.clone(),
+                        )
+                    });
+                    tx.send(super::Event::Failed {
+                        path: path.clone(),
+                        uploaded,
+                    })
+                    .unwrap();
                 }
             });
         }
@@ -144,10 +155,30 @@ async fn process_entry(
         .existing_lockfile
         .get(&state.input_name, &asset.hash);
 
-    // Each local file is named after its own path, so duplicates are written too.
+    // Each local file, and each model, is named after its own path, so
+    // duplicates are written too.
     let is_local = matches!(state.params.target, SyncTarget::Local { .. });
+    let is_dry_run = matches!(state.params.target, SyncTarget::Cloud { dry_run: true });
 
-    if !is_local {
+    if is_dry_run && asset.is_fbx_model() {
+        info!(
+            "Dry run: model {} {}",
+            asset.path,
+            match lockfile_entry {
+                None => "would be uploaded, and what Roblox makes of it downloaded".to_string(),
+                Some(entry) if entry.parts.is_empty() => format!(
+                    "is uploaded as {}, and what Roblox made of it would be downloaded",
+                    entry.asset_id
+                ),
+                Some(entry) => format!(
+                    "is uploaded as {}, with what Roblox made of its parts in the lockfile",
+                    entry.asset_id
+                ),
+            }
+        );
+    }
+
+    if !is_local && !asset.is_fbx_model() {
         let mut seen_hashes = state.seen_hashes.lock().await;
 
         match seen_hashes.entry(asset.hash) {
@@ -164,6 +195,7 @@ async fn process_entry(
                     rel_path: rel_path.clone(),
                     asset_ref: lockfile_entry.map(Into::into),
                     hash: asset.hash,
+                    lockfile_entry: None,
                 };
                 tx.send(event).unwrap();
 
@@ -194,13 +226,13 @@ async fn process_entry(
         .context("Failed to process asset")?;
     }
 
-    let asset_ref = match state.params.backend {
+    let (asset_ref, new_lockfile_entry) = match state.params.backend {
         Some(ref backend) => {
             backend
                 .sync(&state.input_name, &asset, lockfile_entry)
                 .await?
         }
-        None => lockfile_entry.map(Into::into),
+        None => (lockfile_entry.map(Into::into), None),
     };
 
     let event = super::Event::Finished {
@@ -210,6 +242,7 @@ async fn process_entry(
         rel_path: asset.path.clone(),
         hash: asset.hash,
         asset_ref,
+        lockfile_entry: new_lockfile_entry,
     };
     tx.send(event).unwrap();
 
