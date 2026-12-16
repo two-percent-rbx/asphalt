@@ -994,3 +994,112 @@ fn local_path_cannot_overlap_another_input() {
         .failure()
         .stderr(contains("can't overlap the path of input models"));
 }
+
+#[test]
+fn local_refuses_a_manifest_that_lists_files_outside_its_folder() {
+    let project = Project::new();
+    project.write_config(local_config());
+    let animation = project.add_file_at("input/animations/prime.fbx", "fbx/prime.fbx");
+
+    project.run().args(["sync", "local"]).assert().success();
+    fs::remove_file(animation.path()).unwrap();
+
+    let victims = [
+        project.dir.child("victim.rbxm"),
+        project.dir.child("src/server.luau"),
+        project.dir.child("src/back.rbxm"),
+        project.dir.child("output/assets.rbxm"),
+    ];
+    for victim in &victims {
+        victim.write_str("not asphalt's").unwrap();
+    }
+
+    let folder = project.dir.child("output/assets_local");
+    let manifest = folder.child(".asphalt-local");
+    let attacks = [
+        "../../victim.rbxm",
+        "../../src/server.luau",
+        "..\\..\\src\\back.rbxm",
+        "animations/../../../src/back.rbxm",
+        "../assets.rbxm",
+        "./../assets.rbxm",
+    ];
+    let all_files: Vec<&str> = ["animations/prime.rbxm"]
+        .into_iter()
+        .chain(attacks)
+        .collect();
+    let all = serde_json::json!({ "files": all_files });
+    let manifests = attacks
+        .iter()
+        .map(|attack| serde_json::json!({ "files": ["animations/prime.rbxm", attack] }))
+        .chain([all]);
+
+    for contents in manifests {
+        let contents = contents.to_string();
+        manifest.write_str(&contents).unwrap();
+
+        project
+            .run()
+            .args(["sync", "local"])
+            .assert()
+            .failure()
+            .stderr(contains("isn't the path of a .rbxm file in the folder"));
+
+        for victim in &victims {
+            victim.assert("not asphalt's");
+        }
+        folder
+            .child("animations/prime.rbxm")
+            .assert(predicate::path::exists());
+        manifest.assert(contents.as_str());
+    }
+}
+
+#[test]
+fn local_does_not_delete_through_a_link_out_of_its_folder() {
+    let project = Project::new();
+    project.write_config(local_config());
+
+    project.run().args(["sync", "local"]).assert().success();
+
+    let outside = project.dir.child("outside");
+    let victim = outside.child("victim.rbxm");
+    victim.write_str("not asphalt's").unwrap();
+    let folder = project.dir.child("output/assets_local");
+
+    let link = project
+        .dir
+        .path()
+        .join("output")
+        .join("assets_local")
+        .join("animations");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+    // A junction, which needs no privilege, unlike a symbolic link
+    #[cfg(windows)]
+    assert!(
+        std::process::Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(&link)
+            .arg(outside.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    folder
+        .child(".asphalt-local")
+        .write_str(r#"{"files":["animations/victim.rbxm"]}"#)
+        .unwrap();
+
+    project
+        .run()
+        .args(["sync", "local"])
+        .assert()
+        .failure()
+        .stderr(contains("resolves to outside"));
+
+    victim.assert("not asphalt's");
+}

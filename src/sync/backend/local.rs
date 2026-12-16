@@ -20,9 +20,14 @@ use walkdir::WalkDir;
 /// it into the game.
 pub const MANIFEST_NAME: &str = ".asphalt-local";
 
-#[derive(Debug, Default, Serialize, Deserialize)]
-struct Manifest {
-    files: BTreeSet<RelativePathBuf>,
+#[derive(Serialize)]
+struct Manifest<'a> {
+    files: &'a BTreeSet<RelativePathBuf>,
+}
+
+#[derive(Deserialize)]
+struct RawManifest {
+    files: Vec<String>,
 }
 
 /// Writes each input's animations and models as `.rbxm` files to the input's
@@ -200,11 +205,8 @@ fn folded(path: &Path) -> anyhow::Result<RelativePathBuf> {
 /// claimed with an empty one, unless it already holds models Asphalt can't
 /// tell from the user's.
 async fn claim_folder(folder: &Path) -> anyhow::Result<BTreeSet<RelativePathBuf>> {
-    let manifest_path = folder.join(MANIFEST_NAME);
-    if manifest_path.exists() {
-        let manifest: Manifest = serde_json::from_slice(&fs::read(&manifest_path).await?)
-            .with_context(|| format!("Failed to read {}", manifest_path.display()))?;
-        return Ok(manifest.files);
+    if let Some(files) = read_manifest(folder).await? {
+        return Ok(files);
     }
 
     let has_models = folder.exists()
@@ -221,12 +223,50 @@ async fn claim_folder(folder: &Path) -> anyhow::Result<BTreeSet<RelativePathBuf>
         );
     }
 
-    write_manifest(folder, &Manifest::default()).await?;
-    Ok(BTreeSet::new())
+    let files = BTreeSet::new();
+    write_manifest(folder, &files).await?;
+    Ok(files)
 }
 
-async fn write_manifest(folder: &Path, manifest: &Manifest) -> anyhow::Result<()> {
-    let mut json = serde_json::to_string_pretty(manifest)?;
+/// The files a local folder's manifest lists, or `None` without a manifest.
+/// A manifest with any entry that isn't a `.rbxm` file inside the folder is
+/// refused whole, as a corrupt one is.
+async fn read_manifest(folder: &Path) -> anyhow::Result<Option<BTreeSet<RelativePathBuf>>> {
+    let manifest_path = folder.join(MANIFEST_NAME);
+    let data = match fs::read(&manifest_path).await {
+        Ok(data) => data,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+
+    let context = || format!("Failed to read {}", manifest_path.display());
+    let manifest: RawManifest = serde_json::from_slice(&data).with_context(context)?;
+    let files = manifest
+        .files
+        .iter()
+        .map(|entry| manifest_entry(entry))
+        .collect::<anyhow::Result<_>>()
+        .with_context(context)?;
+    Ok(Some(files))
+}
+
+/// A manifest entry: a plain `/`-separated path to a `.rbxm` file in the folder.
+fn manifest_entry(entry: &str) -> anyhow::Result<RelativePathBuf> {
+    let path = RelativePath::new(entry);
+    let is_plain_name = |name: &str| !name.is_empty() && !name.ends_with(['.', ' ']);
+    let is_valid = !entry.contains(['\\', ':'])
+        && !Path::new(entry).is_absolute()
+        && entry.split('/').all(is_plain_name)
+        && path.normalize() == path
+        && entry.ends_with(".rbxm");
+    if !is_valid {
+        bail!("{entry:?} isn't the path of a .rbxm file in the folder");
+    }
+    Ok(path.to_relative_path_buf())
+}
+
+async fn write_manifest(folder: &Path, files: &BTreeSet<RelativePathBuf>) -> anyhow::Result<()> {
+    let mut json = serde_json::to_string_pretty(&Manifest { files })?;
     json.push('\n');
     write_if_changed(&folder.join(MANIFEST_NAME), json.as_bytes()).await
 }
@@ -302,47 +342,83 @@ pub async fn write_if_changed(path: &Path, data: &[u8]) -> anyhow::Result<()> {
 
 /// Deletes the files the manifest lists that aren't in `expected`, and the
 /// directories that leaves empty, then lists `expected` in the manifest.
-/// With `should_keep_stale`, stale files are kept and stay listed.
+/// With `should_keep_stale`, stale files are kept and stay listed. Nothing is
+/// deleted unless every stale file resolves to a path inside the folder.
 pub async fn clean(
     folder: &Path,
     expected: &HashSet<RelativePathBuf>,
     should_keep_stale: bool,
 ) -> anyhow::Result<()> {
-    let manifest_path = folder.join(MANIFEST_NAME);
-    let listed = match fs::read(&manifest_path).await {
-        Ok(data) => {
-            serde_json::from_slice::<Manifest>(&data)
-                .with_context(|| format!("Failed to read {}", manifest_path.display()))?
-                .files
-        }
-        Err(_) => BTreeSet::new(),
-    };
+    let listed = read_manifest(folder).await?.unwrap_or_default();
+    let stale: Vec<&RelativePathBuf> = listed
+        .iter()
+        .filter(|path| !expected.contains(*path))
+        .collect();
 
-    let mut manifest = Manifest {
-        files: expected.iter().cloned().collect(),
-    };
-
-    for stale in listed.iter().filter(|path| !expected.contains(*path)) {
-        if should_keep_stale {
-            manifest.files.insert(stale.clone());
-            continue;
-        }
-
-        let path = stale.to_logical_path(folder);
-        if path.exists() {
-            info!("Deleting stale instance: {}", path.display());
-            fs::remove_file(&path).await?;
-        }
-        remove_empty_parents(folder, stale).await?;
+    let mut files: BTreeSet<RelativePathBuf> = expected.iter().cloned().collect();
+    if should_keep_stale {
+        files.extend(stale.into_iter().cloned());
+        return write_manifest(folder, &files).await;
     }
 
-    write_manifest(folder, &manifest).await
+    let canonical_folder = fs::canonicalize(folder).await?;
+    let mut deletions = Vec::new();
+    for path in &stale {
+        if let Some(target) =
+            resolve_inside(&canonical_folder, &path.to_logical_path(folder)).await?
+        {
+            deletions.push((target, *path));
+        }
+    }
+
+    for (target, path) in deletions {
+        info!("Deleting stale instance: {}", target.display());
+        fs::remove_file(&target).await?;
+        remove_empty_parents(&canonical_folder, folder, path).await?;
+    }
+
+    write_manifest(folder, &files).await
 }
 
-async fn remove_empty_parents(folder: &Path, path: &RelativePath) -> anyhow::Result<()> {
+/// The path of an existing file once links are followed, as long as it's
+/// inside `canonical_folder`, or `None` when there's no file there.
+async fn resolve_inside(canonical_folder: &Path, path: &Path) -> anyhow::Result<Option<PathBuf>> {
+    let (Some(parent), Some(file_name)) = (path.parent(), path.file_name()) else {
+        bail!("{} isn't a file", path.display());
+    };
+    let Ok(parent) = fs::canonicalize(parent).await else {
+        return Ok(None);
+    };
+    if !parent.starts_with(canonical_folder) {
+        bail!(
+            "{} resolves to outside {}, so Asphalt won't delete it",
+            path.display(),
+            canonical_folder.display()
+        );
+    }
+
+    let target = parent.join(file_name);
+    Ok(fs::symlink_metadata(&target)
+        .await
+        .is_ok_and(|metadata| metadata.is_file())
+        .then_some(target))
+}
+
+/// Removes the directories between `path` and the folder that are left empty,
+/// never the folder itself or anything outside it.
+async fn remove_empty_parents(
+    canonical_folder: &Path,
+    folder: &Path,
+    path: &RelativePath,
+) -> anyhow::Result<()> {
     let mut parent = path.parent();
     while let Some(dir) = parent.filter(|dir| !dir.as_str().is_empty()) {
-        let dir_path = dir.to_logical_path(folder);
+        let Ok(dir_path) = fs::canonicalize(dir.to_logical_path(folder)).await else {
+            break;
+        };
+        if dir_path == canonical_folder || !dir_path.starts_with(canonical_folder) {
+            break;
+        }
         let is_empty = match fs::read_dir(&dir_path).await {
             Ok(mut entries) => entries.next_entry().await?.is_none(),
             Err(_) => false,
@@ -358,7 +434,7 @@ async fn remove_empty_parents(folder: &Path, path: &RelativePath) -> anyhow::Res
 
 #[cfg(test)]
 mod tests {
-    use super::{InputPaths, check_local_paths};
+    use super::{InputPaths, check_local_paths, manifest_entry};
     use std::path::{Path, PathBuf};
 
     fn input<'a>(name: &'a str, prefix: &str, local_path: &str) -> InputPaths<'a> {
@@ -406,5 +482,42 @@ mod tests {
         assert!(check_pair("src/shared/local", "models", "src/shared/local").is_err());
         assert!(check_pair("src/shared/local", "models", "src/shared/local/b").is_err());
         assert!(check_pair("src/shared/Local", "models", "src/shared/local").is_err());
+    }
+
+    #[test]
+    fn manifest_lists_rbxm_files_in_the_folder() {
+        assert!(manifest_entry("one.rbxm").is_ok());
+        assert!(manifest_entry("anims/one.rbxm").is_ok());
+        assert!(manifest_entry("anims/.hidden/one.rbxm").is_ok());
+    }
+
+    #[test]
+    fn manifest_refuses_paths_out_of_the_folder() {
+        for entry in [
+            "",
+            "..",
+            "../victim.rbxm",
+            "../../src/server.luau",
+            "..\\..\\src\\back.rbxm",
+            "anims/../one.rbxm",
+            "anims/../../one.rbxm",
+            "./one.rbxm",
+            "anims/./one.rbxm",
+            "anims//one.rbxm",
+            "/one.rbxm",
+            "/anims/one.rbxm",
+            "C:/one.rbxm",
+            "C:one.rbxm",
+            "anims\\one.rbxm",
+            "one.rbxm/",
+            "one.rbxm:stream",
+            ".. /one.rbxm",
+            "anims/.../one.rbxm",
+            "anims/one.luau",
+            "anims/one.rbxmx",
+            "anims",
+        ] {
+            assert!(manifest_entry(entry).is_err(), "{entry:?} was accepted");
+        }
     }
 }
