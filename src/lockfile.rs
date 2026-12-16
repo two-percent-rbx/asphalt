@@ -1,4 +1,4 @@
-use crate::hash::Hash;
+use crate::{hash::Hash, model::RobloxParts};
 use anyhow::{Context, bail};
 use fs_err::tokio as fs;
 use serde::{Deserialize, Serialize};
@@ -18,6 +18,19 @@ pub struct Lockfile {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct LockfileEntry {
     pub asset_id: u64,
+    /// For an FBX model, what Roblox made of each of its parts, so a sync
+    /// doesn't download the model again
+    #[serde(default, skip_serializing_if = "RobloxParts::is_empty")]
+    pub parts: RobloxParts,
+}
+
+impl LockfileEntry {
+    pub fn new(asset_id: u64) -> Self {
+        Self {
+            asset_id,
+            parts: RobloxParts::new(),
+        }
+    }
 }
 
 impl Default for Lockfile {
@@ -126,13 +139,7 @@ fn migrate_from_v1(lockfile: &LockfileV1) -> Lockfile {
 
     for (input_name, entries) in &lockfile.inputs {
         for entry in entries.values() {
-            new_lockfile.insert(
-                input_name,
-                &entry.hash,
-                LockfileEntry {
-                    asset_id: entry.asset_id,
-                },
-            )
+            new_lockfile.insert(input_name, &entry.hash, LockfileEntry::new(entry.asset_id))
         }
     }
 
@@ -147,13 +154,7 @@ async fn migrate_from_v0(lockfile: &LockfileV0, input_name: &str) -> anyhow::Res
             .await
             .context(format!("Failed to hash {}", path.display()))?;
 
-        new_lockfile.insert(
-            input_name,
-            &new_hash,
-            LockfileEntry {
-                asset_id: entry.asset_id,
-            },
-        )
+        new_lockfile.insert(input_name, &new_hash, LockfileEntry::new(entry.asset_id))
     }
 
     Ok(new_lockfile)

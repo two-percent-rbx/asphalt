@@ -167,6 +167,7 @@ dependencies = [
  "predicates",
  "rbx-fbx",
  "rbx_binary",
+ "rbx_dom_weak",
  "rbx_xml",
  "relative-path",
  "reqwest",

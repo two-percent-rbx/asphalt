@@ -102,11 +102,7 @@ pub async fn collect_events(
                             }
 
                             if let AssetRef::Cloud(id) = asset_ref {
-                                new_lockfile.insert(
-                                    &input_name,
-                                    &hash,
-                                    LockfileEntry { asset_id: id },
-                                );
+                                new_lockfile.insert(&input_name, &hash, LockfileEntry::new(id));
                             }
                         }
                         progress.synced += 1;

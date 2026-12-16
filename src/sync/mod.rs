@@ -229,7 +229,10 @@ async fn clean_local_folders(
 
         for (source_path, asset_ref) in input_sources.get(input_name).into_iter().flatten() {
             let instance = match asset_ref {
-                AssetRef::Local(instance) => instance,
+                AssetRef::Local(instance) => {
+                    content_files.extend(instance.content_files.iter().cloned());
+                    instance
+                }
                 AssetRef::Content(file) => {
                     content_files.insert(file.file.clone());
                     continue;

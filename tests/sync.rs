@@ -1785,3 +1785,170 @@ fn local_uses_the_script_for_folder_names_that_cannot_be_locals() {
         .assert(contains("local assets = script").not())
         .assert(contains("local end").not());
 }
+
+fn read_model(path: &ChildPath) -> rbx_dom_weak::WeakDom {
+    rbx_binary::from_reader(fs::read(path).unwrap().as_slice()).unwrap()
+}
+
+fn instances_of<'a>(
+    dom: &'a rbx_dom_weak::WeakDom,
+    class: &'a str,
+) -> impl Iterator<Item = &'a rbx_dom_weak::Instance> {
+    dom.descendants()
+        .filter(move |instance| instance.class == class)
+}
+
+fn mesh_uri(part: &rbx_dom_weak::Instance) -> String {
+    match part.properties.get(&"MeshContent".into()) {
+        Some(rbx_dom_weak::types::Variant::Content(content)) => {
+            content.as_uri().unwrap().to_string()
+        }
+        other => panic!("{} has no MeshContent: {other:?}", part.name),
+    }
+}
+
+#[test]
+fn local_builds_a_model_from_an_fbx() {
+    let project = Project::new();
+    project.write_config(local_config());
+    project.add_file_at("input/models/watch.fbx", "fbx/rigged_watch.fbx");
+    project.add_file_at("input/animations/prime.fbx", "fbx/prime.fbx");
+
+    project.run().args(["sync", "local"]).assert().success();
+
+    let folder = project.dir.child("output/assets");
+    assert_eq!(
+        read_root(&folder.child("animations/prime.rbxm")),
+        ("KeyframeSequence".into(), "prime".into())
+    );
+    let model_file = folder.child("models/watch.rbxm");
+    assert_eq!(read_root(&model_file), ("Model".into(), "watch".into()));
+
+    let content = content_folder(&project);
+    let content_name = content.file_name().unwrap().to_string_lossy().to_string();
+    let meshes = content_files(&project);
+    assert!(!meshes.is_empty());
+    for name in &meshes {
+        let hash = blake3::hash(&fs::read(content.join(name)).unwrap()).to_string();
+        assert_eq!(name, &format!("{hash}.mesh"));
+    }
+
+    let dom = read_model(&model_file);
+    let parts: Vec<_> = instances_of(&dom, "MeshPart").collect();
+    assert!(!parts.is_empty());
+    for part in &parts {
+        let uri = mesh_uri(part);
+        let file = uri
+            .strip_prefix(&format!("rbxasset://{content_name}/"))
+            .unwrap_or_else(|| panic!("{} reads {uri}", part.name));
+        assert!(meshes.contains(&file.to_string()), "{file} wasn't written");
+    }
+
+    let motors: Vec<_> = instances_of(&dom, "Motor6D").collect();
+    assert!(!motors.is_empty(), "The model has no joints");
+    for motor in motors {
+        for property in ["Part0", "Part1"] {
+            let Some(rbx_dom_weak::types::Variant::Ref(part)) =
+                motor.properties.get(&property.into())
+            else {
+                panic!("{} has no {property}", motor.name);
+            };
+            assert_eq!(dom.get_by_ref(*part).unwrap().class, "MeshPart");
+        }
+    }
+
+    project
+        .dir
+        .child("output/assets/init.luau")
+        .assert(contains("[\"models/watch.fbx\"] = models.watch :: Model,"))
+        .assert(contains(
+            "[\"animations/prime.fbx\"] = animations.prime :: KeyframeSequence,",
+        ));
+}
+
+#[test]
+fn local_deletes_the_meshes_of_a_removed_model() {
+    let project = Project::new();
+    project.write_config(local_config());
+    let model = project.add_file_at("input/models/watch.fbx", "fbx/rigged_watch.fbx");
+    project.add_file_at("input/images/keep.png", "test1.png");
+
+    project.run().args(["sync", "local"]).assert().success();
+    let before = content_files(&project);
+    assert!(before.iter().any(|name| name.ends_with(".mesh")));
+
+    fs::remove_file(model.path()).unwrap();
+    project.run().args(["sync", "local"]).assert().success();
+
+    let after = content_files(&project);
+    assert_eq!(after.len(), 1);
+    assert!(after[0].ends_with(".png"));
+    let manifest = fs::read_to_string(content_folder(&project).join(".asphalt-local")).unwrap();
+    assert!(!manifest.contains(".mesh"));
+    project
+        .dir
+        .child("output/assets/models")
+        .assert(predicate::path::missing());
+}
+
+#[test]
+fn local_leaves_an_unchanged_model_alone() {
+    let project = Project::new();
+    project.write_config(local_config());
+    project.add_file_at("input/models/watch.fbx", "fbx/rigged_watch.fbx");
+
+    project.run().args(["sync", "local"]).assert().success();
+    let path = project.dir.child("output/assets/models/watch.rbxm");
+    let before = fs::read(path.path()).unwrap();
+    let modified = || fs::metadata(path.path()).unwrap().modified().unwrap();
+    let first = modified();
+
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    project.run().args(["sync", "local"]).assert().success();
+
+    assert_eq!(first, modified(), "A second run rewrote the model");
+    assert!(before == fs::read(path.path()).unwrap());
+}
+
+#[test]
+fn local_warns_of_an_fbx_it_cannot_build() {
+    let project = Project::new();
+    project.write_config(local_config());
+    project.add_file_at("input/models/clip.fbx", "fbx/prime.fbx");
+
+    project
+        .run()
+        .args(["sync", "local"])
+        .assert()
+        .success()
+        .stderr(contains("models/clip.fbx isn't built as a model"))
+        .stderr(contains("fbx_animations"));
+
+    project
+        .dir
+        .child("output/assets/models/clip.rbxm")
+        .assert(predicate::path::missing());
+}
+
+#[test]
+fn local_without_the_content_folder_leaves_a_model_out() {
+    let project = Project::new();
+    project.write_config(local_config());
+    project.add_file_at("input/models/watch.fbx", "fbx/rigged_watch.fbx");
+
+    project
+        .run()
+        .env(
+            "ASPHALT_CONTENT_PATH",
+            project.content.path().join("missing"),
+        )
+        .args(["sync", "local"])
+        .assert()
+        .success()
+        .stderr(contains("models/watch.fbx is left out"));
+
+    project
+        .dir
+        .child("output/assets/models/watch.rbxm")
+        .assert(predicate::path::missing());
+}

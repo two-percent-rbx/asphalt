@@ -3,6 +3,7 @@ use crate::{
     asset::{Asset, AssetRef, LocalInstance},
     config::Config,
     lockfile::LockfileEntry,
+    model,
 };
 use anyhow::{Context, bail};
 use bytes::Bytes;
@@ -42,79 +43,19 @@ struct RawManifest {
 
 /// Writes each input's animations and models as `.rbxm` files to the input's
 /// folder module, and every other asset to Studio's content folder when it's
-/// found. Without it, those keep the ids in the lockfile.
+/// found. Without it, those keep the ids in the lockfile. An FBX model is
+/// built with rbx-fbx, its meshes written to the content folder.
 pub struct Local {
-    folders: HashMap<String, LocalFolder>,
+    folders: InstanceFolders,
     content: Option<ContentFolder>,
-}
-
-struct LocalFolder {
-    path: PathBuf,
-    canonical_path: PathBuf,
-    /// The files the manifest lists, which each file is added to before it's
-    /// written, so one written by a sync that stops early is still Asphalt's
-    listed: Mutex<BTreeSet<RelativePathBuf>>,
 }
 
 impl Local {
     pub async fn new(config: &Config, content: Option<ContentFolder>) -> anyhow::Result<Self> {
-        let inputs: Vec<InputPaths> = config
-            .inputs
-            .iter()
-            .map(|(name, input)| InputPaths {
-                name,
-                prefix: input.include.get_prefix(),
-                output_path: &input.output_path,
-                folder: input.module_folder(name),
-            })
-            .collect();
-        check_local_paths(&inputs)?;
-
-        let mut folders = HashMap::new();
-        for input in &inputs {
-            let path = config.project_dir.join(&input.folder);
-            let input_config = &config.inputs[input.name];
-            let output_dir = config.project_dir.join(&input_config.output_path);
-            let base_name = input_config.output_basename(input.name);
-            check_no_links(&output_dir, RelativePath::new(base_name))
-                .await
-                .with_context(|| format!("Can't use the folder module of input {}", input.name))?;
-            info!(
-                "Input {} writes its module to: {}",
-                input.name,
-                path.display()
-            );
-            let listed = claim_folder(&path, FileKind::Instance)
-                .await
-                .with_context(|| format!("Can't use the folder module of input {}", input.name))?;
-            let canonical_path = fs::canonicalize(&path).await?;
-
-            // Rojo would see a file and a folder module of one name as two
-            // instances, so the file goes as soon as the folder exists.
-            for (ext, header) in [
-                ("luau", crate::sync::codegen::LUAU_HEADER),
-                ("d.ts", crate::sync::codegen::TYPESCRIPT_HEADER),
-            ] {
-                if let Some(left) =
-                    remove_generated(&output_dir, &format!("{base_name}.{ext}"), header).await?
-                {
-                    warn!(
-                        "{} wasn't written by Asphalt, so it's left in place, and Rojo will see it as well as the folder module {base_name}",
-                        left.display()
-                    );
-                }
-            }
-
-            folders.insert(
-                input.name.to_string(),
-                LocalFolder {
-                    path,
-                    canonical_path,
-                    listed: Mutex::new(listed),
-                },
-            );
+        let folders = InstanceFolders::new(config)?;
+        for input_name in config.inputs.keys() {
+            folders.claim(input_name).await?;
         }
-
         Ok(Self { folders, content })
     }
 
@@ -124,6 +65,10 @@ impl Local {
         asset: &Asset,
         lockfile_entry: Option<&LockfileEntry>,
     ) -> anyhow::Result<Option<AssetRef>> {
+        if asset.is_fbx_model() {
+            return self.sync_fbx_model(input_name, asset, lockfile_entry).await;
+        }
+
         if !asset.is_instance() {
             if let Some(content) = &self.content {
                 let file = content.write(asset).await?;
@@ -138,11 +83,6 @@ impl Local {
             return Ok(lockfile_entry.map(Into::into));
         }
 
-        let folder = self
-            .folders
-            .get(input_name)
-            .context("Failed to find the input's folder module")?;
-
         let name = asset
             .path
             .file_stem()
@@ -153,26 +93,243 @@ impl Local {
         let (data, type_name) =
             tokio::task::spawn_blocking(move || instance_file(&data, is_xml, &name)).await??;
 
-        let path = asset.path.with_extension("rbxm");
-        if path.as_str().eq_ignore_ascii_case("init.rbxm") {
-            bail!(
-                "{} would be written beside init.luau as init.rbxm",
+        let path = instance_path(&asset.path)?;
+        self.folders.write(input_name, &path, &data).await?;
+
+        Ok(Some(AssetRef::Local(LocalInstance {
+            path,
+            type_name,
+            content_files: Vec::new(),
+        })))
+    }
+
+    /// Builds the model of an FBX, with its meshes in Studio's content folder,
+    /// or else the meshes the lockfile says Roblox made of it.
+    async fn sync_fbx_model(
+        &self,
+        input_name: &str,
+        asset: &Asset,
+        lockfile_entry: Option<&LockfileEntry>,
+    ) -> anyhow::Result<Option<AssetRef>> {
+        let mut model = match build_model(asset).await {
+            Ok(model) => model,
+            Err(err) => {
+                warn!(
+                    "{} isn't built as a model, so it's {}: {err:#}. If it's an animation, add it to fbx_animations",
+                    asset.path,
+                    if lockfile_entry.is_some() {
+                        "its uploaded id"
+                    } else {
+                        "left out of the generated code"
+                    }
+                );
+                return Ok(lockfile_entry.map(Into::into));
+            }
+        };
+
+        let mut content_files = Vec::new();
+        if let Some(content) = &self.content {
+            for index in 0..model.parts().len() {
+                let file = content
+                    .write_file(&model.parts()[index].mesh, "mesh")
+                    .await?;
+                model.set_mesh_id(index, &format!("rbxasset://{}", file.uri));
+                content_files.push(file.file);
+            }
+        } else if let Some(entry) = lockfile_entry
+            && model::has_every_part(&model, &entry.parts)
+        {
+            model::apply_roblox_parts(&mut model, &entry.parts)?;
+        } else {
+            warn!(
+                "{} is left out of the generated code: Studio's content folder wasn't found for its meshes, and the lockfile doesn't have Roblox's",
                 asset.path
             );
+            return Ok(None);
         }
 
-        let mut listed = folder.listed.lock().await;
+        Ok(Some(
+            self.folders
+                .write_model(input_name, &asset.path, &model, content_files)
+                .await?,
+        ))
+    }
+}
+
+/// Builds the model of an FBX asset, named after its file.
+pub async fn build_model(asset: &Asset) -> anyhow::Result<rbx_fbx::Model> {
+    let name = asset
+        .path
+        .file_stem()
+        .context("File has no name")?
+        .to_string();
+    let data = asset.data.clone();
+    tokio::task::spawn_blocking(move || model::build(&data, &name)).await?
+}
+
+/// The path of the instance file written for an asset in its input.
+fn instance_path(asset_path: &RelativePath) -> anyhow::Result<RelativePathBuf> {
+    let path = asset_path.with_extension("rbxm");
+    if path.as_str().eq_ignore_ascii_case("init.rbxm") {
+        bail!("{asset_path} would be written beside init.luau as init.rbxm");
+    }
+    Ok(path)
+}
+
+/// The folder module of each input, which instance files are written to. A
+/// folder is claimed when it's first written to, or by
+/// [`InstanceFolders::claim`].
+pub struct InstanceFolders {
+    folders: HashMap<String, LocalFolder>,
+}
+
+struct LocalFolder {
+    path: PathBuf,
+    /// The input's `output_path`, which holds the folder module
+    output_dir: PathBuf,
+    base_name: String,
+    claimed: Mutex<Option<ClaimedFolder>>,
+}
+
+struct ClaimedFolder {
+    canonical_path: PathBuf,
+    /// The files the manifest lists, which each file is added to before it's
+    /// written, so one written by a sync that stops early is still Asphalt's
+    listed: BTreeSet<RelativePathBuf>,
+}
+
+impl InstanceFolders {
+    pub fn new(config: &Config) -> anyhow::Result<Self> {
+        let inputs: Vec<InputPaths> = config
+            .inputs
+            .iter()
+            .map(|(name, input)| InputPaths {
+                name,
+                prefix: input.include.get_prefix(),
+                output_path: &input.output_path,
+                folder: input.module_folder(name),
+            })
+            .collect();
+        check_local_paths(&inputs)?;
+
+        let folders = config
+            .inputs
+            .iter()
+            .map(|(name, input)| {
+                let folder = LocalFolder {
+                    path: config.project_dir.join(input.module_folder(name)),
+                    output_dir: config.project_dir.join(&input.output_path),
+                    base_name: input.output_basename(name).to_string(),
+                    claimed: Mutex::new(None),
+                };
+                (name.clone(), folder)
+            })
+            .collect();
+        Ok(Self { folders })
+    }
+
+    /// Claims the input's folder module, if it isn't yet: lists what's
+    /// Asphalt's in it, and deletes the generated file of the same name.
+    pub async fn claim(&self, input_name: &str) -> anyhow::Result<()> {
+        let folder = self.folder(input_name)?;
+        let mut claimed = folder.claimed.lock().await;
+        folder.claim(input_name, &mut claimed).await
+    }
+
+    /// Writes `data` to `path` in the input's folder module, claiming it first.
+    pub async fn write(
+        &self,
+        input_name: &str,
+        path: &RelativePathBuf,
+        data: &[u8],
+    ) -> anyhow::Result<()> {
+        let folder = self.folder(input_name)?;
+        let mut claimed = folder.claimed.lock().await;
+        folder.claim(input_name, &mut claimed).await?;
+        let Some(claimed) = claimed.as_mut() else {
+            unreachable!("the folder was just claimed");
+        };
         write_listed(
             &folder.path,
-            &folder.canonical_path,
-            &mut listed,
-            &path,
-            &data,
+            &claimed.canonical_path,
+            &mut claimed.listed,
+            path,
+            data,
         )
-        .await?;
-        drop(listed);
+        .await
+    }
 
-        Ok(Some(AssetRef::Local(LocalInstance { path, type_name })))
+    /// Writes a model built from the FBX at `asset_path` in the input, which
+    /// reads `content_files`.
+    pub async fn write_model(
+        &self,
+        input_name: &str,
+        asset_path: &RelativePath,
+        model: &rbx_fbx::Model,
+        content_files: Vec<RelativePathBuf>,
+    ) -> anyhow::Result<AssetRef> {
+        let path = instance_path(asset_path)?;
+        let data = model.to_rbxm()?;
+        self.write(input_name, &path, &data).await?;
+        Ok(AssetRef::Local(LocalInstance {
+            path,
+            type_name: "Model",
+            content_files,
+        }))
+    }
+
+    fn folder(&self, input_name: &str) -> anyhow::Result<&LocalFolder> {
+        self.folders
+            .get(input_name)
+            .context("Failed to find the input's folder module")
+    }
+}
+
+impl LocalFolder {
+    async fn claim(
+        &self,
+        input_name: &str,
+        claimed: &mut Option<ClaimedFolder>,
+    ) -> anyhow::Result<()> {
+        if claimed.is_some() {
+            return Ok(());
+        }
+        let context = || format!("Can't use the folder module of input {input_name}");
+
+        check_no_links(&self.output_dir, RelativePath::new(&self.base_name))
+            .await
+            .with_context(context)?;
+        info!(
+            "Input {input_name} writes its module to: {}",
+            self.path.display()
+        );
+        let listed = claim_folder(&self.path, FileKind::Instance)
+            .await
+            .with_context(context)?;
+        let canonical_path = fs::canonicalize(&self.path).await?;
+
+        // Rojo would see a file and a folder module of one name as two
+        // instances, so the file goes as soon as the folder exists.
+        for (ext, header) in [
+            ("luau", crate::sync::codegen::LUAU_HEADER),
+            ("d.ts", crate::sync::codegen::TYPESCRIPT_HEADER),
+        ] {
+            let base_name = &self.base_name;
+            if let Some(left) =
+                remove_generated(&self.output_dir, &format!("{base_name}.{ext}"), header).await?
+            {
+                warn!(
+                    "{} wasn't written by Asphalt, so it's left in place, and Rojo will see it as well as the folder module {base_name}",
+                    left.display()
+                );
+            }
+        }
+
+        *claimed = Some(ClaimedFolder {
+            canonical_path,
+            listed,
+        });
+        Ok(())
     }
 }
 
