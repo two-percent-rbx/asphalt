@@ -26,16 +26,16 @@ pub struct Cloud {
     folders: Result<InstanceFolders, String>,
     /// The id of each asset uploaded this sync, by input and hash, so FBX
     /// models with the same bytes, which aren't deduplicated, upload once
-    uploads: Mutex<HashMap<(String, Hash), Arc<OnceCell<u64>>>>,
+    uploads: Cells<(String, Hash), u64>,
     /// What Roblox made of each uploaded model downloaded this sync, by id
-    downloads: Mutex<HashMap<u64, Arc<OnceCell<model::RobloxParts>>>>,
+    downloads: Cells<u64, model::RobloxParts>,
 }
 
+/// A value per key, which the first to ask for it makes and the rest wait for.
+type Cells<K, V> = Mutex<HashMap<K, Arc<OnceCell<V>>>>;
+
 /// The cell for `key`, made empty the first time it's asked for.
-async fn cell<K: Eq + StdHash, V>(
-    cells: &Mutex<HashMap<K, Arc<OnceCell<V>>>>,
-    key: K,
-) -> Arc<OnceCell<V>> {
+async fn cell<K: Eq + StdHash, V>(cells: &Cells<K, V>, key: K) -> Arc<OnceCell<V>> {
     cells.lock().await.entry(key).or_default().clone()
 }
 
