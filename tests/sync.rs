@@ -1113,6 +1113,25 @@ fn local_refuses_a_manifest_that_lists_files_outside_its_folder() {
     }
 }
 
+/// A link from `link` to the directory `target`: a junction on Windows, which
+/// needs no privilege, unlike a symbolic link.
+fn link_dir(link: &Path, target: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    assert!(
+        std::process::Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(link)
+            .arg(target)
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
 #[test]
 fn local_does_not_delete_through_a_link_out_of_its_folder() {
     let project = Project::new();
@@ -1125,26 +1144,14 @@ fn local_does_not_delete_through_a_link_out_of_its_folder() {
     victim.write_str("not asphalt's").unwrap();
     let folder = project.dir.child("output/assets_local");
 
-    let link = project
-        .dir
-        .path()
-        .join("output")
-        .join("assets_local")
-        .join("animations");
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(outside.path(), &link).unwrap();
-    // A junction, which needs no privilege, unlike a symbolic link
-    #[cfg(windows)]
-    assert!(
-        std::process::Command::new("cmd")
-            .arg("/C")
-            .arg("mklink")
-            .arg("/J")
-            .arg(&link)
-            .arg(outside.path())
-            .status()
-            .unwrap()
-            .success()
+    link_dir(
+        &project
+            .dir
+            .path()
+            .join("output")
+            .join("assets_local")
+            .join("animations"),
+        outside.path(),
     );
 
     folder
@@ -1207,4 +1214,67 @@ fn local_owns_files_written_by_a_sync_that_stopped() {
         read_root(&folder.child("animations/prime.rbxm")),
         ("Model".into(), "prime".into())
     );
+}
+
+#[test]
+fn local_does_not_write_through_a_link_out_of_its_folder() {
+    let project = Project::new();
+    project.write_config(local_config());
+    project.add_file_at("input/animations/prime.fbx", "fbx/prime.fbx");
+
+    project.run().args(["sync", "local"]).assert().success();
+
+    let outside = project.dir.child("outside");
+    let victim = outside.child("prime.rbxm");
+    victim.write_str("not asphalt's").unwrap();
+    let animations = project
+        .dir
+        .path()
+        .join("output")
+        .join("assets_local")
+        .join("animations");
+    fs::remove_dir_all(&animations).unwrap();
+    link_dir(&animations, outside.path());
+    project.add_file_at("input/animations/second.fbx", "fbx/prime.fbx");
+
+    project
+        .run()
+        .args(["sync", "local"])
+        .assert()
+        .failure()
+        .stderr(contains("is a link, so Asphalt won't write through it"));
+
+    victim.assert("not asphalt's");
+    outside
+        .child("second.rbxm")
+        .assert(predicate::path::missing());
+    assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 1);
+}
+
+// Only on Unix, as a link to a file needs a privilege on Windows
+#[cfg(unix)]
+#[test]
+fn local_does_not_write_its_manifest_through_a_link() {
+    let project = Project::new();
+    project.write_config(local_config());
+    project.run().args(["sync", "local"]).assert().success();
+
+    let victim = project.dir.child("victim.json");
+    victim.write_str(r#"{"files":[]} "#).unwrap();
+    let manifest = project
+        .dir
+        .path()
+        .join("output/assets_local/.asphalt-local");
+    fs::remove_file(&manifest).unwrap();
+    std::os::unix::fs::symlink(victim.path(), &manifest).unwrap();
+    project.add_file_at("input/animations/prime.fbx", "fbx/prime.fbx");
+
+    project
+        .run()
+        .args(["sync", "local"])
+        .assert()
+        .failure()
+        .stderr(contains("is a link, so Asphalt won't write through it"));
+
+    victim.assert(r#"{"files":[]} "#);
 }

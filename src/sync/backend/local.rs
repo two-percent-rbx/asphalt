@@ -39,6 +39,7 @@ pub struct Local {
 
 struct LocalFolder {
     path: PathBuf,
+    canonical_path: PathBuf,
     /// The files the manifest lists, which each file is added to before it's
     /// written, so one written by a sync that stops early is still Asphalt's
     listed: Mutex<BTreeSet<RelativePathBuf>>,
@@ -69,10 +70,12 @@ impl Local {
             let listed = claim_folder(&path)
                 .await
                 .with_context(|| format!("Can't use the local_path of input {}", input.name))?;
+            let canonical_path = fs::canonicalize(&path).await?;
             folders.insert(
                 input.name.to_string(),
                 LocalFolder {
                     path,
+                    canonical_path,
                     listed: Mutex::new(listed),
                 },
             );
@@ -116,6 +119,7 @@ impl Local {
         let target = path.to_logical_path(&folder.path);
 
         let mut listed = folder.listed.lock().await;
+        check_no_links(&folder.path, &path).await?;
         if !listed.contains(&path) {
             if let Ok(existing) = fs::read(&target).await
                 && existing != data
@@ -128,6 +132,7 @@ impl Local {
             listed.insert(path.clone());
             write_manifest(&folder.path, &listed).await?;
         }
+        let target = create_parent_inside(&folder.canonical_path, &target).await?;
         write_if_changed(&target, &data).await?;
         drop(listed);
 
@@ -284,7 +289,47 @@ fn manifest_entry(entry: &str) -> anyhow::Result<RelativePathBuf> {
 async fn write_manifest(folder: &Path, files: &BTreeSet<RelativePathBuf>) -> anyhow::Result<()> {
     let mut json = serde_json::to_string_pretty(&Manifest { files })?;
     json.push('\n');
+    check_no_links(folder, RelativePath::new(MANIFEST_NAME)).await?;
     write_if_changed(&folder.join(MANIFEST_NAME), json.as_bytes()).await
+}
+
+/// Refuses a path in the folder that goes through a symbolic link or a
+/// junction, or is one, as writing there could reach outside the folder.
+async fn check_no_links(folder: &Path, path: &RelativePath) -> anyhow::Result<()> {
+    let mut current = folder.to_path_buf();
+    for name in path.iter() {
+        current.push(name);
+        match fs::symlink_metadata(&current).await {
+            Ok(metadata) if metadata.file_type().is_symlink() => bail!(
+                "{} is a link, so Asphalt won't write through it",
+                current.display()
+            ),
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(())
+}
+
+/// Creates the parent directories of `target` and gives its path through
+/// them once links are followed, as long as that's inside the folder.
+async fn create_parent_inside(canonical_folder: &Path, target: &Path) -> anyhow::Result<PathBuf> {
+    let (Some(parent), Some(file_name)) = (target.parent(), target.file_name()) else {
+        bail!("{} isn't a file", target.display());
+    };
+    fs::create_dir_all(parent)
+        .await
+        .context("Failed to create parent directories")?;
+    let parent = fs::canonicalize(parent).await?;
+    if !parent.starts_with(canonical_folder) {
+        bail!(
+            "{} resolves to outside {}, so Asphalt won't write it",
+            target.display(),
+            canonical_folder.display()
+        );
+    }
+    Ok(parent.join(file_name))
 }
 
 /// The asset as a binary model file whose one root instance is named `name`,
