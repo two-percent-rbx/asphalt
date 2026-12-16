@@ -8,11 +8,14 @@ use std::path::PathBuf;
 mod cloud;
 pub use cloud::Cloud;
 
+pub mod content;
+pub use content::ContentFolder;
+
 mod debug;
 pub use debug::Debug;
 
-mod studio;
-pub use studio::Studio;
+pub mod local;
+pub use local::Local;
 
 pub trait Backend {
     async fn new(params: Params) -> anyhow::Result<Self>

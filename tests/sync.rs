@@ -1,6 +1,10 @@
 use assert_fs::{fixture::ChildPath, prelude::*};
 use common::Project;
-use predicates::{Predicate, prelude::predicate, str::contains};
+use predicates::{
+    Predicate,
+    prelude::{PredicateBooleanExt, predicate},
+    str::contains,
+};
 use std::{fs, path::Path};
 use toml::toml;
 
@@ -487,4 +491,950 @@ fn fbx_outside_fbx_animations_is_a_model() {
             .unwrap()
             .contains_key(&hash(&source))
     );
+}
+
+const MODEL_XML: &str = r#"<roblox version="4">
+	<Item class="Model" referent="RBX0">
+		<Properties>
+			<string name="Name">Saved Name</string>
+		</Properties>
+		<Item class="Part" referent="RBX1">
+			<Properties>
+				<string name="Name">Handle</string>
+			</Properties>
+		</Item>
+	</Item>
+</roblox>"#;
+
+fn local_config() -> toml::Table {
+    toml! {
+        [creator]
+        type = "user"
+        id = 12345
+
+        [inputs.assets]
+        path = "input/**/*"
+        output_path = "output"
+        fbx_animations = "input/animations/**/*.fbx"
+    }
+}
+
+fn add_models(project: &Project) {
+    project
+        .dir
+        .child("input/models/hero.rbxmx")
+        .write_str(MODEL_XML)
+        .unwrap();
+
+    let dom = rbx_xml::from_reader(MODEL_XML.as_bytes(), Default::default()).unwrap();
+    let mut binary = Vec::new();
+    rbx_binary::to_writer(&mut binary, &dom, dom.root().children()).unwrap();
+    project
+        .dir
+        .child("input/models/tool.rbxm")
+        .write_binary(&binary)
+        .unwrap();
+}
+
+fn read_root(path: &ChildPath) -> (String, String) {
+    let dom = rbx_binary::from_reader(fs::read(path).unwrap().as_slice()).unwrap();
+    let [root] = dom.root().children() else {
+        panic!("{} has more than one root", path.display());
+    };
+    let root = dom.get_by_ref(*root).unwrap();
+    (root.class.to_string(), root.name.to_string())
+}
+
+#[test]
+fn local_writes_instances_named_after_their_files() {
+    let project = Project::new();
+    project.write_config(local_config());
+    project.add_file_at("input/animations/prime.fbx", "fbx/prime.fbx");
+    add_models(&project);
+
+    project
+        .run()
+        .env_remove("ASPHALT_API_KEY")
+        .args(["sync", "local"])
+        .assert()
+        .success();
+
+    let folder = project.dir.child("output/assets_local");
+    assert_eq!(
+        read_root(&folder.child("animations/prime.rbxm")),
+        ("KeyframeSequence".into(), "prime".into())
+    );
+    assert_eq!(
+        read_root(&folder.child("models/hero.rbxm")),
+        ("Model".into(), "hero".into())
+    );
+    assert_eq!(
+        read_root(&folder.child("models/tool.rbxm")),
+        ("Model".into(), "tool".into())
+    );
+
+    project
+        .dir
+        .child("output/assets.luau")
+        .assert(contains(
+            "local instance: Instance = (script.Parent :: Instance):WaitForChild(\"assets_local\")",
+        ))
+        .assert(contains(
+            "[\"animations/prime.fbx\"] = find({ \"animations\", \"prime\" }) :: KeyframeSequence,",
+        ))
+        .assert(contains(
+            "[\"models/hero.rbxmx\"] = find({ \"models\", \"hero\" }) :: Model,",
+        ))
+        .assert(contains(
+            "[\"models/tool.rbxm\"] = find({ \"models\", \"tool\" }) :: Model,",
+        ));
+}
+
+#[test]
+fn local_keeps_the_keys_of_cloud() {
+    let project = Project::new();
+    let mut config = local_config();
+    config.insert(
+        "codegen".into(),
+        toml! {
+            style = "nested"
+            strip_extensions = true
+            typescript = true
+        }
+        .into(),
+    );
+    project.write_config(config);
+    project.add_file_at("input/animations/prime.fbx", "fbx/prime.fbx");
+
+    project.run().args(["sync", "local"]).assert().success();
+
+    project.dir.child("output/assets.luau").assert(contains(
+        "prime = find({ \"animations\", \"prime\" }) :: KeyframeSequence,",
+    ));
+    project
+        .dir
+        .child("output/assets.d.ts")
+        .assert(contains("prime: KeyframeSequence"));
+
+    project
+        .run()
+        .args(["sync", "--api-key", "test"])
+        .assert()
+        .success();
+
+    project
+        .dir
+        .child("output/assets.luau")
+        .assert(contains("prime = \"rbxassetid://"));
+}
+
+#[test]
+fn local_uses_the_lockfile_id_outside_studio() {
+    let project = Project::new();
+    let mut config = local_config();
+    config.insert(
+        "codegen".into(),
+        toml! {
+            style = "nested"
+            strip_extensions = true
+            typescript = true
+        }
+        .into(),
+    );
+    project.write_config(config);
+    project.add_file_at("input/animations/prime.fbx", "fbx/prime.fbx");
+    add_models(&project);
+    project
+        .run()
+        .args(["sync", "--api-key", "test"])
+        .assert()
+        .success();
+    let lockfile = fs::read(project.dir.child("asphalt.lock.toml")).unwrap();
+    let cloud_code = fs::read_to_string(project.dir.child("output/assets.luau")).unwrap();
+    let id = cloud_code
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("prime = "))
+        .unwrap()
+        .trim_end_matches(',');
+
+    project
+        .dir
+        .child("input/models/new.rbxmx")
+        .write_str(&MODEL_XML.replace("Handle", "Blade"))
+        .unwrap();
+    project.run().args(["sync", "local"]).assert().success();
+
+    project
+        .dir
+        .child("output/assets.luau")
+        .assert(contains(
+            "local is_studio = game:GetService(\"RunService\"):IsStudio()",
+        ))
+        .assert(contains(format!(
+            "prime = if is_studio then find({{ \"animations\", \"prime\" }}) :: KeyframeSequence else {id},"
+        )))
+        .assert(contains("hero = if is_studio then find({ \"models\", \"hero\" }) :: Model else \"rbxassetid://"))
+        .assert(contains("new = find({ \"models\", \"new\" }) :: Model,"));
+    project
+        .dir
+        .child("output/assets.d.ts")
+        .assert(contains("prime: KeyframeSequence | string"))
+        .assert(contains("new: Model\n"));
+    assert_eq!(
+        fs::read(project.dir.child("asphalt.lock.toml")).unwrap(),
+        lockfile
+    );
+}
+
+#[test]
+fn local_writes_other_assets_to_the_content_folder() {
+    let project = Project::new();
+    project.write_config(local_config());
+    let sound = project.add_file_at("input/sounds/hit.ogg", "test1.png");
+    project.add_file_at("input/sounds/new.ogg", "test2.jpg");
+
+    let lockfile = {
+        let mut table = toml::Table::new();
+        table.insert("version".into(), 2.into());
+        table.insert("inputs".into(), {
+            let mut inputs = toml::Table::new();
+            inputs.insert("assets".into(), {
+                let mut assets = toml::Table::new();
+                assets.insert(hash(&sound), {
+                    let mut entry = toml::Table::new();
+                    entry.insert("asset_id".into(), toml::Value::Integer(777));
+                    entry.into()
+                });
+                assets.into()
+            });
+            inputs.into()
+        });
+        table
+    };
+    project.write_lockfile(lockfile.clone());
+
+    project.run().args(["sync", "local"]).assert().success();
+
+    project
+        .dir
+        .child("output/assets.luau")
+        .assert(contains(
+            "[\"sounds/hit.ogg\"] = if is_studio then \"rbxasset://.asphalt-",
+        ))
+        .assert(contains(".ogg\" else \"rbxassetid://777\","))
+        .assert(contains("[\"sounds/new.ogg\"] = \"rbxasset://.asphalt-"))
+        .assert(contains("local function find").not());
+
+    project
+        .dir
+        .child("asphalt.lock.toml")
+        .assert(toml_eq(lockfile.into()));
+}
+
+#[test]
+fn local_does_not_write_a_lockfile() {
+    let project = Project::new();
+    project.write_config(local_config());
+    project.add_file_at("input/animations/prime.fbx", "fbx/prime.fbx");
+
+    project.run().args(["sync", "local"]).assert().success();
+
+    project
+        .dir
+        .child("asphalt.lock.toml")
+        .assert(predicate::path::missing());
+}
+
+#[test]
+fn local_deletes_instances_of_removed_files() {
+    let project = Project::new();
+    project.write_config(local_config());
+    let animation = project.add_file_at("input/animations/prime.fbx", "fbx/prime.fbx");
+    add_models(&project);
+
+    project.run().args(["sync", "local"]).assert().success();
+
+    let folder = project.dir.child("output/assets_local");
+    folder.child("notes.txt").write_str("kept").unwrap();
+    fs::remove_file(animation.path()).unwrap();
+    fs::remove_file(project.dir.child("input/models/tool.rbxm").path()).unwrap();
+
+    project.run().args(["sync", "local"]).assert().success();
+
+    folder
+        .child("animations")
+        .assert(predicate::path::missing());
+    folder
+        .child("models/tool.rbxm")
+        .assert(predicate::path::missing());
+    folder
+        .child("models/hero.rbxm")
+        .assert(predicate::path::exists());
+    folder.child("notes.txt").assert(predicate::path::exists());
+    project
+        .dir
+        .child("output/assets.luau")
+        .assert(contains("prime").not());
+}
+
+#[test]
+fn local_leaves_unchanged_files_alone() {
+    let project = Project::new();
+    project.write_config(local_config());
+    project.add_file_at("input/animations/prime.fbx", "fbx/prime.fbx");
+    add_models(&project);
+
+    project.run().args(["sync", "local"]).assert().success();
+
+    let paths = [
+        "output/assets_local/animations/prime.rbxm",
+        "output/assets_local/models/hero.rbxm",
+        "output/assets_local/models/tool.rbxm",
+        "output/assets.luau",
+    ];
+    let modified = |path: &str| {
+        fs::metadata(project.dir.child(path).path())
+            .unwrap()
+            .modified()
+            .unwrap()
+    };
+    let before: Vec<_> = paths.iter().map(|path| modified(path)).collect();
+
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    project.run().args(["sync", "local"]).assert().success();
+
+    let after: Vec<_> = paths.iter().map(|path| modified(path)).collect();
+    assert_eq!(before, after, "A second run rewrote unchanged files");
+}
+
+#[test]
+fn local_path_is_configurable() {
+    let project = Project::new();
+    let mut config = local_config();
+    config["inputs"]["assets"]
+        .as_table_mut()
+        .unwrap()
+        .insert("local_path".into(), "local/assets".into());
+    project.write_config(config);
+    project.add_file_at("input/animations/prime.fbx", "fbx/prime.fbx");
+
+    project.run().args(["sync", "local"]).assert().success();
+
+    project
+        .dir
+        .child("local/assets/animations/prime.rbxm")
+        .assert(predicate::path::exists());
+    project.dir.child("output/assets.luau").assert(contains(
+        "local instance: Instance = ((script.Parent :: Instance).Parent :: Instance):WaitForChild(\"local\"):WaitForChild(\"assets\")",
+    ));
+}
+
+#[test]
+fn local_path_cannot_overlap_the_input() {
+    let project = Project::new();
+    let mut config = local_config();
+    config["inputs"]["assets"]
+        .as_table_mut()
+        .unwrap()
+        .insert("local_path".into(), "input/local".into());
+    project.write_config(config);
+
+    project
+        .run()
+        .args(["sync", "local"])
+        .assert()
+        .failure()
+        .stderr(contains("Bad local_path"));
+}
+
+#[test]
+fn local_watch_syncs_again_on_change() {
+    let project = Project::new();
+    project.write_config(local_config());
+    project.add_file_at("input/animations/prime.fbx", "fbx/prime.fbx");
+
+    struct KillOnDrop(std::process::Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let _child = KillOnDrop(
+        std::process::Command::new(assert_cmd::cargo::cargo_bin!())
+            .args(["sync", "local", "--watch"])
+            .current_dir(project.dir.path())
+            .env("ASPHALT_TEST", "true")
+            .env("ASPHALT_CONTENT_PATH", project.content.path())
+            .env_remove("ASPHALT_API_KEY")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+
+    let wait_for = |path: &str, should_exist: bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while project.dir.child(path).exists() != should_exist {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Timed out waiting for {path}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    };
+
+    // The watcher starts before the first sync, so it sees every change after it.
+    wait_for("output/assets_local/animations/prime.rbxm", true);
+
+    project.add_file_at("input/animations/second.fbx", "fbx/prime.fbx");
+    wait_for("output/assets_local/animations/second.rbxm", true);
+
+    fs::remove_file(project.dir.child("input/animations/prime.fbx").path()).unwrap();
+    wait_for("output/assets_local/animations/prime.rbxm", false);
+
+    // Only the lockfile changes after this sync, which shows it's watched.
+    let sound = project.add_file_at("input/sounds/hit.ogg", "test1.png");
+    project.add_file_at("input/animations/third.fbx", "fbx/prime.fbx");
+    wait_for("output/assets_local/animations/third.rbxm", true);
+    std::thread::sleep(std::time::Duration::from_millis(500));
+
+    project.write_lockfile({
+        let mut table = toml::Table::new();
+        table.insert("version".into(), 2.into());
+        table.insert("inputs".into(), {
+            let mut inputs = toml::Table::new();
+            inputs.insert("assets".into(), {
+                let mut assets = toml::Table::new();
+                assets.insert(hash(&sound), {
+                    let mut entry = toml::Table::new();
+                    entry.insert("asset_id".into(), toml::Value::Integer(777));
+                    entry.into()
+                });
+                assets.into()
+            });
+            inputs.into()
+        });
+        table
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !fs::read_to_string(project.dir.child("output/assets.luau").path())
+        .unwrap()
+        .contains("rbxassetid://777")
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Timed out waiting for the lockfile's id"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn local_keeps_files_it_did_not_write() {
+    let project = Project::new();
+    project.write_config(local_config());
+    let animation = project.add_file_at("input/animations/prime.fbx", "fbx/prime.fbx");
+
+    project.run().args(["sync", "local"]).assert().success();
+
+    let folder = project.dir.child("output/assets_local");
+    let handmade = folder.child("animations/handmade.rbxm");
+    handmade.write_str("not asphalt's").unwrap();
+    fs::remove_file(animation.path()).unwrap();
+
+    project.run().args(["sync", "local"]).assert().success();
+
+    folder
+        .child("animations/prime.rbxm")
+        .assert(predicate::path::missing());
+    handmade.assert("not asphalt's");
+}
+
+#[test]
+fn local_refuses_a_folder_of_models_it_did_not_write() {
+    let project = Project::new();
+    project.write_config(local_config());
+    project.add_file_at("input/animations/prime.fbx", "fbx/prime.fbx");
+    let handmade = project
+        .dir
+        .child("output/assets_local/models/handmade.rbxm");
+    handmade.write_str("not asphalt's").unwrap();
+
+    project
+        .run()
+        .args(["sync", "local"])
+        .assert()
+        .failure()
+        .stderr(contains("no .asphalt-local"));
+
+    handmade.assert("not asphalt's");
+    project
+        .dir
+        .child("output/assets_local/animations")
+        .assert(predicate::path::missing());
+}
+
+#[test]
+fn local_does_not_overwrite_a_file_it_did_not_write() {
+    let project = Project::new();
+    project.write_config(local_config());
+
+    project.run().args(["sync", "local"]).assert().success();
+
+    project.add_file_at("input/animations/prime.fbx", "fbx/prime.fbx");
+    let handmade = project
+        .dir
+        .child("output/assets_local/animations/prime.rbxm");
+    handmade.write_str("not asphalt's").unwrap();
+
+    project
+        .run()
+        .args(["sync", "local"])
+        .assert()
+        .failure()
+        .stderr(contains("is in the way"));
+
+    handmade.assert("not asphalt's");
+}
+
+#[test]
+fn local_path_cannot_be_shared() {
+    let project = Project::new();
+    project.write_config(toml! {
+        [creator]
+        type = "user"
+        id = 12345
+
+        [inputs.animations]
+        path = "animations/**/*"
+        output_path = "output"
+        local_path = "output/local"
+
+        [inputs.models]
+        path = "models/**/*"
+        output_path = "output"
+        local_path = "output/local/models"
+    });
+
+    project
+        .run()
+        .args(["sync", "local"])
+        .assert()
+        .failure()
+        .stderr(contains("can't overlap the local_path of input"));
+}
+
+#[test]
+fn local_path_cannot_overlap_another_input() {
+    let project = Project::new();
+    project.write_config(toml! {
+        [creator]
+        type = "user"
+        id = 12345
+
+        [inputs.animations]
+        path = "animations/**/*"
+        output_path = "output"
+        local_path = "Models/generated"
+
+        [inputs.models]
+        path = "models/**/*.rbxm"
+        output_path = "output"
+    });
+
+    project
+        .run()
+        .args(["sync", "local"])
+        .assert()
+        .failure()
+        .stderr(contains("can't overlap the path of input models"));
+}
+
+#[test]
+fn local_refuses_a_manifest_that_lists_files_outside_its_folder() {
+    let project = Project::new();
+    project.write_config(local_config());
+    let animation = project.add_file_at("input/animations/prime.fbx", "fbx/prime.fbx");
+
+    project.run().args(["sync", "local"]).assert().success();
+    fs::remove_file(animation.path()).unwrap();
+
+    let victims = [
+        project.dir.child("victim.rbxm"),
+        project.dir.child("src/server.luau"),
+        project.dir.child("src/back.rbxm"),
+        project.dir.child("output/assets.rbxm"),
+    ];
+    for victim in &victims {
+        victim.write_str("not asphalt's").unwrap();
+    }
+
+    let folder = project.dir.child("output/assets_local");
+    let manifest = folder.child(".asphalt-local");
+    let attacks = [
+        "../../victim.rbxm",
+        "../../src/server.luau",
+        "..\\..\\src\\back.rbxm",
+        "animations/../../../src/back.rbxm",
+        "../assets.rbxm",
+        "./../assets.rbxm",
+    ];
+    let all_files: Vec<&str> = ["animations/prime.rbxm"]
+        .into_iter()
+        .chain(attacks)
+        .collect();
+    let all = serde_json::json!({ "files": all_files });
+    let manifests = attacks
+        .iter()
+        .map(|attack| serde_json::json!({ "files": ["animations/prime.rbxm", attack] }))
+        .chain([all]);
+
+    for contents in manifests {
+        let contents = contents.to_string();
+        manifest.write_str(&contents).unwrap();
+
+        project
+            .run()
+            .args(["sync", "local"])
+            .assert()
+            .failure()
+            .stderr(contains("isn't the path of a .rbxm file in the folder"));
+
+        for victim in &victims {
+            victim.assert("not asphalt's");
+        }
+        folder
+            .child("animations/prime.rbxm")
+            .assert(predicate::path::exists());
+        manifest.assert(contents.as_str());
+    }
+}
+
+/// A link from `link` to the directory `target`: a junction on Windows, which
+/// needs no privilege, unlike a symbolic link.
+fn link_dir(link: &Path, target: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    assert!(
+        std::process::Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(link)
+            .arg(target)
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+#[test]
+fn local_does_not_delete_through_a_link_out_of_its_folder() {
+    let project = Project::new();
+    project.write_config(local_config());
+
+    project.run().args(["sync", "local"]).assert().success();
+
+    let outside = project.dir.child("outside");
+    let victim = outside.child("victim.rbxm");
+    victim.write_str("not asphalt's").unwrap();
+    let folder = project.dir.child("output/assets_local");
+
+    link_dir(
+        &project
+            .dir
+            .path()
+            .join("output")
+            .join("assets_local")
+            .join("animations"),
+        outside.path(),
+    );
+
+    folder
+        .child(".asphalt-local")
+        .write_str(r#"{"files":["animations/victim.rbxm"]}"#)
+        .unwrap();
+
+    project
+        .run()
+        .args(["sync", "local"])
+        .assert()
+        .failure()
+        .stderr(contains("resolves to outside"));
+
+    victim.assert("not asphalt's");
+}
+
+#[test]
+fn local_owns_files_written_by_a_sync_that_stopped() {
+    let converted = {
+        let project = Project::new();
+        project.write_config(local_config());
+        project.add_file_at("input/animations/prime.fbx", "fbx/prime.fbx");
+        project.run().args(["sync", "local"]).assert().success();
+        fs::read(
+            project
+                .dir
+                .child("output/assets_local/animations/prime.rbxm"),
+        )
+        .unwrap()
+    };
+
+    let project = Project::new();
+    project.write_config(local_config());
+    let animation = project.add_file_at("input/animations/prime.fbx", "fbx/prime.fbx");
+    let copy = project.dir.child("input/animations/prime.rbxm");
+    copy.write_binary(&converted).unwrap();
+
+    // Both write the same bytes to animations/prime.rbxm, then the sync stops
+    // before it cleans the folder.
+    project
+        .run()
+        .args(["sync", "local"])
+        .assert()
+        .failure()
+        .stderr(contains("are both written to animations/prime.rbxm"));
+
+    let folder = project.dir.child("output/assets_local");
+    folder
+        .child(".asphalt-local")
+        .assert(contains("\"animations/prime.rbxm\""));
+
+    fs::remove_file(animation.path()).unwrap();
+    add_models(&project);
+    fs::copy(project.dir.child("input/models/tool.rbxm"), copy.path()).unwrap();
+
+    project.run().args(["sync", "local"]).assert().success();
+
+    assert_eq!(
+        read_root(&folder.child("animations/prime.rbxm")),
+        ("Model".into(), "prime".into())
+    );
+}
+
+#[test]
+fn local_does_not_write_through_a_link_out_of_its_folder() {
+    let project = Project::new();
+    project.write_config(local_config());
+    project.add_file_at("input/animations/prime.fbx", "fbx/prime.fbx");
+
+    project.run().args(["sync", "local"]).assert().success();
+
+    let outside = project.dir.child("outside");
+    let victim = outside.child("prime.rbxm");
+    victim.write_str("not asphalt's").unwrap();
+    let animations = project
+        .dir
+        .path()
+        .join("output")
+        .join("assets_local")
+        .join("animations");
+    fs::remove_dir_all(&animations).unwrap();
+    link_dir(&animations, outside.path());
+    project.add_file_at("input/animations/second.fbx", "fbx/prime.fbx");
+
+    project
+        .run()
+        .args(["sync", "local"])
+        .assert()
+        .failure()
+        .stderr(contains("is a link, so Asphalt won't write through it"));
+
+    victim.assert("not asphalt's");
+    outside
+        .child("second.rbxm")
+        .assert(predicate::path::missing());
+    assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 1);
+}
+
+// Only on Unix, as a link to a file needs a privilege on Windows
+#[cfg(unix)]
+#[test]
+fn local_does_not_write_its_manifest_through_a_link() {
+    let project = Project::new();
+    project.write_config(local_config());
+    project.run().args(["sync", "local"]).assert().success();
+
+    let victim = project.dir.child("victim.json");
+    victim.write_str(r#"{"files":[]} "#).unwrap();
+    let manifest = project
+        .dir
+        .path()
+        .join("output/assets_local/.asphalt-local");
+    fs::remove_file(&manifest).unwrap();
+    std::os::unix::fs::symlink(victim.path(), &manifest).unwrap();
+    project.add_file_at("input/animations/prime.fbx", "fbx/prime.fbx");
+
+    project
+        .run()
+        .args(["sync", "local"])
+        .assert()
+        .failure()
+        .stderr(contains("is a link, so Asphalt won't write through it"));
+
+    victim.assert(r#"{"files":[]} "#);
+}
+
+fn content_folder(project: &Project) -> std::path::PathBuf {
+    let mut folders: Vec<_> = fs::read_dir(project.content.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(folders.len(), 1, "{folders:?}");
+    folders.remove(0)
+}
+
+fn content_files(project: &Project) -> Vec<String> {
+    let mut names: Vec<_> = fs::read_dir(content_folder(project))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+        .filter(|name| name != ".asphalt-local")
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn local_writes_images_to_the_content_folder() {
+    let project = Project::new();
+    project.write_config(local_config());
+    let uploaded = project.add_file_at("input/images/icon.png", "test1.png");
+    project.add_file_at("input/images/new.png", "test2.jpg");
+
+    let mut table = toml::Table::new();
+    table.insert("version".into(), 2.into());
+    table.insert("inputs".into(), {
+        let mut inputs = toml::Table::new();
+        inputs.insert("assets".into(), {
+            let mut assets = toml::Table::new();
+            assets.insert(hash(&uploaded), {
+                let mut entry = toml::Table::new();
+                entry.insert("asset_id".into(), toml::Value::Integer(555));
+                entry.into()
+            });
+            assets.into()
+        });
+        inputs.into()
+    });
+    project.write_lockfile(table);
+
+    project.run().args(["sync", "local"]).assert().success();
+
+    let folder = content_folder(&project);
+    let names = content_files(&project);
+    assert_eq!(names.len(), 2);
+    for name in &names {
+        let hash = blake3::hash(&fs::read(folder.join(name)).unwrap()).to_string();
+        assert_eq!(name, &format!("{hash}.png"));
+    }
+    let folder_name = folder.file_name().unwrap().to_string_lossy().to_string();
+    assert!(folder_name.starts_with(".asphalt-"));
+
+    project
+        .dir
+        .child("output/assets.luau")
+        .assert(contains(format!(
+            "[\"images/icon.png\"] = if is_studio then \"rbxasset://{folder_name}/"
+        )))
+        .assert(contains(".png\" else \"rbxassetid://555\","))
+        .assert(contains(format!(
+            "[\"images/new.png\"] = \"rbxasset://{folder_name}/"
+        )));
+}
+
+#[test]
+fn local_deletes_stale_content_files_and_keeps_others() {
+    let project = Project::new();
+    project.write_config(local_config());
+    project.add_file_at("input/images/keep.png", "test1.png");
+    let removed = project.add_file_at("input/images/gone.png", "test2.jpg");
+
+    project.run().args(["sync", "local"]).assert().success();
+    let before = content_files(&project);
+    assert_eq!(before.len(), 2);
+
+    let folder = content_folder(&project);
+    fs::write(folder.join("mine.txt"), "not asphalt's").unwrap();
+
+    fs::remove_file(removed.path()).unwrap();
+    project.run().args(["sync", "local"]).assert().success();
+
+    let after = content_files(&project);
+    assert_eq!(after.len(), 2);
+    assert!(after.contains(&"mine.txt".to_string()));
+    let kept = after.iter().find(|name| *name != "mine.txt").unwrap();
+    assert!(before.contains(kept));
+    let manifest = fs::read_to_string(folder.join(".asphalt-local")).unwrap();
+    assert!(manifest.contains(kept.as_str()));
+    assert_eq!(manifest.matches(".png").count(), 1);
+}
+
+#[test]
+fn local_does_not_write_content_through_a_link() {
+    let project = Project::new();
+    project.write_config(local_config());
+    project.add_file_at("input/images/keep.png", "test1.png");
+    project.run().args(["sync", "local"]).assert().success();
+
+    let folder = content_folder(&project);
+    let outside = assert_fs::TempDir::new().unwrap();
+    fs::write(outside.path().join("victim.png"), "x").unwrap();
+    let manifest = fs::read_to_string(folder.join(".asphalt-local")).unwrap();
+    fs::write(
+        folder.join(".asphalt-local"),
+        manifest.replace("\"files\": [", "\"files\": [\n    \"../victim.png\","),
+    )
+    .unwrap();
+
+    project
+        .run()
+        .args(["sync", "local"])
+        .assert()
+        .failure()
+        .stderr(contains("isn't the path of a file"));
+    assert!(outside.path().join("victim.png").exists());
+}
+
+#[test]
+fn local_warns_when_the_content_folder_is_missing() {
+    let project = Project::new();
+    project.write_config(local_config());
+    add_models(&project);
+    project.add_file_at("input/images/icon.png", "test1.png");
+
+    project
+        .run()
+        .env(
+            "ASPHALT_CONTENT_PATH",
+            project.content.path().join("missing"),
+        )
+        .args(["sync", "local"])
+        .assert()
+        .success()
+        .stderr(contains("content folder"))
+        .stderr(contains("images/icon.png is left out"));
+
+    project
+        .dir
+        .child("output/assets_local/models/hero.rbxm")
+        .assert(predicate::path::exists());
+    assert!(!project.content.path().join("missing").exists());
+}
+
+#[test]
+fn local_refuses_to_find_the_real_content_folder_in_tests() {
+    let project = Project::new();
+    project.write_config(local_config());
+    project.add_file_at("input/images/icon.png", "test1.png");
+
+    project
+        .run()
+        .env_remove("ASPHALT_CONTENT_PATH")
+        .args(["sync", "local"])
+        .assert()
+        .failure()
+        .stderr(contains("ASPHALT_CONTENT_PATH must be set in tests"));
 }

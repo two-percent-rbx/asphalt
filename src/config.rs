@@ -97,10 +97,27 @@ pub struct Input {
     #[schemars(with = "Option<String>")]
     pub fbx_animations: Option<Glob>,
 
+    /// The directory that `asphalt sync local` writes this input's animations and models to, as .rbxm files. Defaults to a folder named `<input name>_local` in `output_path`. Asphalt lists the files it writes there in `.asphalt-local`, and deletes only those that no longer match an input file. It can't overlap any input's `path`, another input's `local_path`, or hold an `output_path`
+    pub local_path: Option<PathBuf>,
+
     /// A map of paths relative to the input path to existing assets on Roblox
     #[serde(default)]
     #[schemars(with = "HashMap<PathBuf, WebAsset>")]
     pub web: HashMap<RelativePathBuf, WebAsset>,
+}
+
+impl Input {
+    /// Where `sync local` writes this input's instance files, relative to the project directory.
+    pub fn local_path(&self, input_name: &str) -> PathBuf {
+        self.local_path
+            .clone()
+            .unwrap_or_else(|| self.output_path.join(format!("{input_name}_local")))
+    }
+
+    /// The basename of the generated code files.
+    pub fn output_basename<'a>(&'a self, input_name: &'a str) -> &'a str {
+        self.output_basename.as_deref().unwrap_or(input_name)
+    }
 }
 
 /// An asset that exists on Roblox

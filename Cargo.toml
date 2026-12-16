@@ -25,6 +25,7 @@ indicatif-log-bridge = "0.2.3"
 # A git dependency until keyframe-fbx is published; then it moves to a crates.io version.
 keyframe-fbx = { git = "https://github.com/two-percent-rbx/keyframe-fbx", rev = "5f6eb36fb88eb8d3500dbc002a0a8eb1a5e45d56", default-features = false }
 log = "0.4.29"
+notify-debouncer-mini = "0.8.0"
 rbx_binary = { version = "3.0.0", features = ["serde"] }
 rbx_xml = "3.0.0"
 relative-path = { version = "2.0.1", features = ["serde"] }
@@ -41,6 +42,9 @@ serde_json = "1.0.149"
 tokio = { version = "1.52.1", features = ["full"] }
 toml = "1.1.2"
 walkdir = "2.5.0"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.6.2"
 
 [dev-dependencies]
 assert_cmd = "2.2.1"

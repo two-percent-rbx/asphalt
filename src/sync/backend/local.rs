@@ -1,0 +1,653 @@
+use super::content::ContentFolder;
+use crate::{
+    asset::{Asset, AssetRef, ContentFile, LocalInstance},
+    config::Config,
+    lockfile::LockfileEntry,
+};
+use anyhow::{Context, bail};
+use bytes::Bytes;
+use fs_err::tokio as fs;
+use log::{debug, info, warn};
+use relative_path::{RelativePath, RelativePathBuf};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    path::{Path, PathBuf},
+};
+use tokio::sync::Mutex;
+use walkdir::WalkDir;
+
+/// Lists the files Asphalt wrote to a local folder, which are the only ones
+/// it overwrites or deletes there. It has no extension, so Rojo doesn't sync
+/// it into the game.
+pub const MANIFEST_NAME: &str = ".asphalt-local";
+
+/// What a folder's manifest lists: instance files in a local folder, or any
+/// file in a content folder.
+#[derive(Clone, Copy)]
+pub enum FileKind {
+    Instance,
+    Content,
+}
+
+#[derive(Serialize)]
+struct Manifest<'a> {
+    files: &'a BTreeSet<RelativePathBuf>,
+}
+
+#[derive(Deserialize)]
+struct RawManifest {
+    files: Vec<String>,
+}
+
+/// Writes each input's animations and models as `.rbxm` files to the input's
+/// local folder, and every other asset to Studio's content folder when it's
+/// found. Without it, those keep the ids in the lockfile.
+pub struct Local {
+    folders: HashMap<String, LocalFolder>,
+    content: Option<ContentFolder>,
+}
+
+struct LocalFolder {
+    path: PathBuf,
+    canonical_path: PathBuf,
+    /// The files the manifest lists, which each file is added to before it's
+    /// written, so one written by a sync that stops early is still Asphalt's
+    listed: Mutex<BTreeSet<RelativePathBuf>>,
+}
+
+impl Local {
+    pub async fn new(config: &Config, content: Option<ContentFolder>) -> anyhow::Result<Self> {
+        let inputs: Vec<InputPaths> = config
+            .inputs
+            .iter()
+            .map(|(name, input)| InputPaths {
+                name,
+                prefix: input.include.get_prefix(),
+                output_path: &input.output_path,
+                local_path: input.local_path(name),
+            })
+            .collect();
+        check_local_paths(&inputs)?;
+
+        let mut folders = HashMap::new();
+        for input in &inputs {
+            let path = config.project_dir.join(&input.local_path);
+            info!(
+                "Input {} writes its instances to: {}",
+                input.name,
+                path.display()
+            );
+            let listed = claim_folder(&path, FileKind::Instance)
+                .await
+                .with_context(|| format!("Can't use the local_path of input {}", input.name))?;
+            let canonical_path = fs::canonicalize(&path).await?;
+            folders.insert(
+                input.name.to_string(),
+                LocalFolder {
+                    path,
+                    canonical_path,
+                    listed: Mutex::new(listed),
+                },
+            );
+        }
+
+        Ok(Self { folders, content })
+    }
+
+    pub async fn sync(
+        &self,
+        input_name: &str,
+        asset: &Asset,
+        lockfile_entry: Option<&LockfileEntry>,
+    ) -> anyhow::Result<Option<AssetRef>> {
+        if !asset.is_instance() {
+            if let Some(content) = &self.content {
+                let file = content.write(asset).await?;
+                return Ok(Some(AssetRef::Content(ContentFile {
+                    asset_id: lockfile_entry.map(|entry| entry.asset_id),
+                    ..file
+                })));
+            }
+            if lockfile_entry.is_none() {
+                warn!(
+                    "{} is left out of the generated code: it can't be an instance, hasn't been uploaded and Studio's content folder wasn't found",
+                    asset.path
+                );
+            }
+            return Ok(lockfile_entry.map(Into::into));
+        }
+
+        let folder = self
+            .folders
+            .get(input_name)
+            .context("Failed to find the input's local folder")?;
+
+        let name = asset
+            .path
+            .file_stem()
+            .context("File has no name")?
+            .to_string();
+        let data = asset.data.clone();
+        let is_xml = asset.ext == "rbxmx";
+        let (data, type_name) =
+            tokio::task::spawn_blocking(move || instance_file(&data, is_xml, &name)).await??;
+
+        let path = asset.path.with_extension("rbxm");
+
+        let mut listed = folder.listed.lock().await;
+        write_listed(
+            &folder.path,
+            &folder.canonical_path,
+            &mut listed,
+            &path,
+            &data,
+        )
+        .await?;
+        drop(listed);
+
+        Ok(Some(AssetRef::Local(LocalInstance {
+            path,
+            type_name,
+            asset_id: lockfile_entry.map(|entry| entry.asset_id),
+        })))
+    }
+}
+
+/// Writes `data` to `path` in the folder, listing the file in the manifest
+/// first, and refusing to replace a file the manifest doesn't list.
+pub async fn write_listed(
+    folder: &Path,
+    canonical_folder: &Path,
+    listed: &mut BTreeSet<RelativePathBuf>,
+    path: &RelativePathBuf,
+    data: &[u8],
+) -> anyhow::Result<()> {
+    let target = path.to_logical_path(folder);
+    check_no_links(folder, path).await?;
+    if !listed.contains(path) {
+        if let Ok(existing) = fs::read(&target).await
+            && existing != data
+        {
+            bail!(
+                "{} is in the way: Asphalt didn't write it, so it won't overwrite it",
+                target.display()
+            );
+        }
+        listed.insert(path.clone());
+        write_manifest(folder, listed).await?;
+    }
+    let target = create_parent_inside(canonical_folder, &target).await?;
+    write_if_changed(&target, data).await
+}
+
+struct InputPaths<'a> {
+    name: &'a str,
+    prefix: PathBuf,
+    output_path: &'a Path,
+    local_path: PathBuf,
+}
+
+/// Each local folder must hold only what Asphalt writes there, and nothing it
+/// writes there may be read as an input. Paths are compared ignoring case, as
+/// Windows and macOS do.
+fn check_local_paths(inputs: &[InputPaths]) -> anyhow::Result<()> {
+    for input in inputs {
+        let name = input.name;
+        let context = || format!("Bad local_path for input {name}");
+
+        if input.local_path.is_absolute() {
+            bail!(
+                "{}: it must be relative to the project directory",
+                context()
+            );
+        }
+        let local_path = folded(&input.local_path).with_context(context)?;
+        if local_path.as_str().is_empty() {
+            bail!("{}: it can't be the project directory", context());
+        }
+
+        for other in inputs {
+            let other_name = other.name;
+
+            if folded(other.output_path)?.starts_with(&local_path) {
+                bail!(
+                    "{}: it can't be the output_path of input {other_name}, or hold it",
+                    context()
+                );
+            }
+
+            let prefix = folded(&other.prefix)?;
+            if prefix.starts_with(&local_path) || local_path.starts_with(&prefix) {
+                bail!(
+                    "{}: it can't overlap the path of input {other_name}",
+                    context()
+                );
+            }
+
+            if other.name == name {
+                continue;
+            }
+            let other_local_path = folded(&other.local_path)?;
+            if other_local_path.starts_with(&local_path)
+                || local_path.starts_with(&other_local_path)
+            {
+                bail!(
+                    "{}: it can't overlap the local_path of input {other_name}",
+                    context()
+                );
+            }
+        }
+    }
+
+    Ok(())
+}
+
+pub fn normalize(path: &Path) -> anyhow::Result<RelativePathBuf> {
+    let path = RelativePathBuf::from_path(path)
+        .with_context(|| format!("{} isn't a relative path", path.display()))?
+        .normalize();
+    if path.as_str() == ".." || path.as_str().starts_with("../") {
+        bail!("{path} is outside the project directory");
+    }
+    Ok(path)
+}
+
+fn folded(path: &Path) -> anyhow::Result<RelativePathBuf> {
+    Ok(RelativePathBuf::from(
+        normalize(path)?.as_str().to_lowercase(),
+    ))
+}
+
+/// The files a local folder's manifest lists. A folder without a manifest is
+/// claimed with an empty one, unless it already holds models Asphalt can't
+/// tell from the user's.
+pub async fn claim_folder(
+    folder: &Path,
+    kind: FileKind,
+) -> anyhow::Result<BTreeSet<RelativePathBuf>> {
+    if let Some(files) = read_manifest(folder, kind).await? {
+        return Ok(files);
+    }
+
+    let has_files = folder.exists()
+        && WalkDir::new(folder).into_iter().any(|entry| {
+            entry.is_ok_and(|entry| {
+                entry.file_type().is_file()
+                    && match kind {
+                        FileKind::Instance => {
+                            entry.path().extension().is_some_and(|ext| ext == "rbxm")
+                        }
+                        FileKind::Content => true,
+                    }
+            })
+        });
+    if has_files {
+        bail!(
+            "{} holds files but no {MANIFEST_NAME}, so Asphalt can't tell its own files from others. Empty it, or choose another folder",
+            folder.display()
+        );
+    }
+
+    let files = BTreeSet::new();
+    write_manifest(folder, &files).await?;
+    Ok(files)
+}
+
+/// The files a local folder's manifest lists, or `None` without a manifest.
+/// A manifest with any entry that isn't a file of its kind inside the folder is
+/// refused whole, as a corrupt one is.
+pub async fn read_manifest(
+    folder: &Path,
+    kind: FileKind,
+) -> anyhow::Result<Option<BTreeSet<RelativePathBuf>>> {
+    let manifest_path = folder.join(MANIFEST_NAME);
+    let data = match fs::read(&manifest_path).await {
+        Ok(data) => data,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+
+    let context = || format!("Failed to read {}", manifest_path.display());
+    let manifest: RawManifest = serde_json::from_slice(&data).with_context(context)?;
+    let files = manifest
+        .files
+        .iter()
+        .map(|entry| manifest_entry(entry, kind))
+        .collect::<anyhow::Result<_>>()
+        .with_context(context)?;
+    Ok(Some(files))
+}
+
+/// A manifest entry: a plain `/`-separated path to a file in the folder,
+/// which for instances is a `.rbxm` file.
+fn manifest_entry(entry: &str, kind: FileKind) -> anyhow::Result<RelativePathBuf> {
+    let path = RelativePath::new(entry);
+    let is_plain_name = |name: &str| !name.is_empty() && !name.ends_with(['.', ' ']);
+    let is_valid = !entry.contains(['\\', ':'])
+        && !Path::new(entry).is_absolute()
+        && entry.split('/').all(is_plain_name)
+        && path.normalize() == path
+        && entry != MANIFEST_NAME
+        && match kind {
+            FileKind::Instance => entry.ends_with(".rbxm"),
+            FileKind::Content => true,
+        };
+    if !is_valid {
+        match kind {
+            FileKind::Instance => bail!("{entry:?} isn't the path of a .rbxm file in the folder"),
+            FileKind::Content => bail!("{entry:?} isn't the path of a file in the folder"),
+        }
+    }
+    Ok(path.to_relative_path_buf())
+}
+
+pub async fn write_manifest(
+    folder: &Path,
+    files: &BTreeSet<RelativePathBuf>,
+) -> anyhow::Result<()> {
+    let mut json = serde_json::to_string_pretty(&Manifest { files })?;
+    json.push('\n');
+    check_no_links(folder, RelativePath::new(MANIFEST_NAME)).await?;
+    write_if_changed(&folder.join(MANIFEST_NAME), json.as_bytes()).await
+}
+
+/// Refuses a path in the folder that goes through a symbolic link or a
+/// junction, or is one, as writing there could reach outside the folder.
+async fn check_no_links(folder: &Path, path: &RelativePath) -> anyhow::Result<()> {
+    let mut current = folder.to_path_buf();
+    for name in path.iter() {
+        current.push(name);
+        match fs::symlink_metadata(&current).await {
+            Ok(metadata) if metadata.file_type().is_symlink() => bail!(
+                "{} is a link, so Asphalt won't write through it",
+                current.display()
+            ),
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(())
+}
+
+/// Creates the parent directories of `target` and gives its path through
+/// them once links are followed, as long as that's inside the folder.
+pub async fn create_parent_inside(
+    canonical_folder: &Path,
+    target: &Path,
+) -> anyhow::Result<PathBuf> {
+    let (Some(parent), Some(file_name)) = (target.parent(), target.file_name()) else {
+        bail!("{} isn't a file", target.display());
+    };
+    fs::create_dir_all(parent)
+        .await
+        .context("Failed to create parent directories")?;
+    let parent = fs::canonicalize(parent).await?;
+    if !parent.starts_with(canonical_folder) {
+        bail!(
+            "{} resolves to outside {}, so Asphalt won't write it",
+            target.display(),
+            canonical_folder.display()
+        );
+    }
+    Ok(parent.join(file_name))
+}
+
+/// The asset as a binary model file whose one root instance is named `name`,
+/// so Rojo serves it under the same name.
+fn instance_file(data: &Bytes, is_xml: bool, name: &str) -> anyhow::Result<(Bytes, &'static str)> {
+    let mut dom = if is_xml {
+        rbx_xml::from_reader(
+            data.as_ref(),
+            rbx_xml::DecodeOptions::new()
+                .property_behavior(rbx_xml::DecodePropertyBehavior::ReadUnknown),
+        )?
+    } else {
+        rbx_binary::from_reader(data.as_ref())?
+    };
+
+    let roots = dom.root().children().to_vec();
+    let [root] = roots[..] else {
+        bail!(
+            "A model needs one root instance to be synced locally, but this one has {}",
+            roots.len()
+        );
+    };
+
+    let instance = dom
+        .get_by_ref_mut(root)
+        .context("Failed to get the root instance")?;
+    let type_name = type_name(&instance.class);
+
+    if !is_xml && instance.name == name {
+        return Ok((data.clone(), type_name));
+    }
+
+    instance.name = name.to_string();
+
+    let mut writer = Vec::new();
+    rbx_binary::to_writer(&mut writer, &dom, &[root])?;
+    Ok((writer.into(), type_name))
+}
+
+fn type_name(class: &str) -> &'static str {
+    match class {
+        "KeyframeSequence" => "KeyframeSequence",
+        "CurveAnimation" => "CurveAnimation",
+        "Model" => "Model",
+        "Folder" => "Folder",
+        _ => "Instance",
+    }
+}
+
+/// Rojo resends a file whenever it's written, so one that hasn't changed is left alone.
+pub async fn write_if_changed(path: &Path, data: &[u8]) -> anyhow::Result<()> {
+    if let Ok(existing) = fs::read(path).await
+        && existing == data
+    {
+        debug!("Unchanged: {}", path.display());
+        return Ok(());
+    }
+
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .await
+            .context("Failed to create parent directories")?;
+    }
+
+    fs::write(path, data)
+        .await
+        .with_context(|| format!("Failed to write {}", path.display()))?;
+
+    Ok(())
+}
+
+/// Deletes the files the manifest lists that aren't in `expected`, and the
+/// directories that leaves empty, then lists `expected` in the manifest.
+/// With `should_keep_stale`, stale files are kept and stay listed. Nothing is
+/// deleted unless every stale file resolves to a path inside the folder.
+pub async fn clean(
+    folder: &Path,
+    kind: FileKind,
+    expected: &HashSet<RelativePathBuf>,
+    should_keep_stale: bool,
+) -> anyhow::Result<()> {
+    let listed = read_manifest(folder, kind).await?.unwrap_or_default();
+    let stale: Vec<&RelativePathBuf> = listed
+        .iter()
+        .filter(|path| !expected.contains(*path))
+        .collect();
+
+    let mut files: BTreeSet<RelativePathBuf> = expected.iter().cloned().collect();
+    if should_keep_stale {
+        files.extend(stale.into_iter().cloned());
+        return write_manifest(folder, &files).await;
+    }
+
+    let canonical_folder = fs::canonicalize(folder).await?;
+    let mut deletions = Vec::new();
+    for path in &stale {
+        if let Some(target) =
+            resolve_inside(&canonical_folder, &path.to_logical_path(folder)).await?
+        {
+            deletions.push((target, *path));
+        }
+    }
+
+    for (target, path) in deletions {
+        info!(
+            "Deleting stale file: {}",
+            path.to_logical_path(folder).display()
+        );
+        fs::remove_file(&target).await?;
+        remove_empty_parents(&canonical_folder, folder, path).await?;
+    }
+
+    write_manifest(folder, &files).await
+}
+
+/// The path of an existing file once links are followed, as long as it's
+/// inside `canonical_folder`, or `None` when there's no file there.
+async fn resolve_inside(canonical_folder: &Path, path: &Path) -> anyhow::Result<Option<PathBuf>> {
+    let (Some(parent), Some(file_name)) = (path.parent(), path.file_name()) else {
+        bail!("{} isn't a file", path.display());
+    };
+    let Ok(parent) = fs::canonicalize(parent).await else {
+        return Ok(None);
+    };
+    if !parent.starts_with(canonical_folder) {
+        bail!(
+            "{} resolves to outside {}, so Asphalt won't delete it",
+            path.display(),
+            canonical_folder.display()
+        );
+    }
+
+    let target = parent.join(file_name);
+    Ok(fs::symlink_metadata(&target)
+        .await
+        .is_ok_and(|metadata| metadata.is_file())
+        .then_some(target))
+}
+
+/// Removes the directories between `path` and the folder that are left empty,
+/// never the folder itself or anything outside it.
+async fn remove_empty_parents(
+    canonical_folder: &Path,
+    folder: &Path,
+    path: &RelativePath,
+) -> anyhow::Result<()> {
+    let mut parent = path.parent();
+    while let Some(dir) = parent.filter(|dir| !dir.as_str().is_empty()) {
+        let Ok(dir_path) = fs::canonicalize(dir.to_logical_path(folder)).await else {
+            break;
+        };
+        if dir_path == canonical_folder || !dir_path.starts_with(canonical_folder) {
+            break;
+        }
+        let is_empty = match fs::read_dir(&dir_path).await {
+            Ok(mut entries) => entries.next_entry().await?.is_none(),
+            Err(_) => false,
+        };
+        if !is_empty {
+            break;
+        }
+        fs::remove_dir(&dir_path).await?;
+        parent = dir.parent();
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FileKind, InputPaths, check_local_paths, manifest_entry};
+    use std::path::{Path, PathBuf};
+
+    fn input<'a>(name: &'a str, prefix: &str, local_path: &str) -> InputPaths<'a> {
+        InputPaths {
+            name,
+            prefix: PathBuf::from(prefix),
+            output_path: Path::new("src/shared"),
+            local_path: PathBuf::from(local_path),
+        }
+    }
+
+    fn check(local_path: &str) -> anyhow::Result<()> {
+        check_local_paths(&[input("assets", "assets", local_path)])
+    }
+
+    #[test]
+    fn local_path_beside_the_output() {
+        assert!(check("src/shared/assets_local").is_ok());
+        assert!(check("src/local").is_ok());
+    }
+
+    #[test]
+    fn local_path_must_hold_only_its_own_files() {
+        assert!(check(".").is_err());
+        assert!(check("src").is_err());
+        assert!(check("src/shared").is_err());
+        assert!(check("assets").is_err());
+        assert!(check("assets/local").is_err());
+        assert!(check("Assets/local").is_err());
+        assert!(check("../elsewhere").is_err());
+        assert!(check("src/../../elsewhere").is_err());
+    }
+
+    #[test]
+    fn local_path_cannot_overlap_another_input() {
+        let check_pair = |local_path: &str, other_prefix: &str, other_local_path: &str| {
+            check_local_paths(&[
+                input("a", "assets", local_path),
+                input("b", other_prefix, other_local_path),
+            ])
+        };
+
+        assert!(check_pair("src/shared/a_local", "models", "src/shared/b_local").is_ok());
+        assert!(check_pair("models/generated", "models", "src/shared/b_local").is_err());
+        assert!(check_pair("src/shared/local", "models", "src/shared/local").is_err());
+        assert!(check_pair("src/shared/local", "models", "src/shared/local/b").is_err());
+        assert!(check_pair("src/shared/Local", "models", "src/shared/local").is_err());
+    }
+
+    #[test]
+    fn manifest_lists_rbxm_files_in_the_folder() {
+        assert!(manifest_entry("one.rbxm", FileKind::Instance).is_ok());
+        assert!(manifest_entry("anims/one.rbxm", FileKind::Instance).is_ok());
+        assert!(manifest_entry("anims/.hidden/one.rbxm", FileKind::Instance).is_ok());
+    }
+
+    #[test]
+    fn manifest_refuses_paths_out_of_the_folder() {
+        for entry in [
+            "",
+            "..",
+            "../victim.rbxm",
+            "../../src/server.luau",
+            "..\\..\\src\\back.rbxm",
+            "anims/../one.rbxm",
+            "anims/../../one.rbxm",
+            "./one.rbxm",
+            "anims/./one.rbxm",
+            "anims//one.rbxm",
+            "/one.rbxm",
+            "/anims/one.rbxm",
+            "C:/one.rbxm",
+            "C:one.rbxm",
+            "anims\\one.rbxm",
+            "one.rbxm/",
+            "one.rbxm:stream",
+            ".. /one.rbxm",
+            "anims/.../one.rbxm",
+            "anims/one.luau",
+            "anims/one.rbxmx",
+            "anims",
+        ] {
+            assert!(
+                manifest_entry(entry, FileKind::Instance).is_err(),
+                "{entry:?} was accepted"
+            );
+        }
+    }
+}

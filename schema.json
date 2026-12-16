@@ -112,6 +112,13 @@
             "null"
           ]
         },
+        "local_path": {
+          "description": "The directory that `asphalt sync local` writes this input's animations and models to, as .rbxm files. Defaults to a folder named `<input name>_local` in `output_path`. Asphalt lists the files it writes there in `.asphalt-local`, and deletes only those that no longer match an input file. It can't overlap any input's `path`, another input's `local_path`, or hold an `output_path`",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "output_basename": {
           "description": "The basename of the file to output the generated code",
           "type": [
