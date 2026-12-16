@@ -93,6 +93,10 @@ pub struct Input {
     #[serde(default = "default_true")]
     pub bleed: bool,
 
+    /// A glob pattern, like `path`, for the FBX files in this input that are animations. They're converted into KeyframeSequences and uploaded as animations. Other FBX files upload as models
+    #[schemars(with = "Option<String>")]
+    pub fbx_animations: Option<Glob>,
+
     /// A map of paths relative to the input path to existing assets on Roblox
     #[serde(default)]
     #[schemars(with = "HashMap<PathBuf, WebAsset>")]

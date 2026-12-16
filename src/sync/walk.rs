@@ -2,6 +2,7 @@ use crate::{
     asset::{self, Asset},
     cli::SyncTarget,
     config::Config,
+    glob::Glob,
     hash::Hash,
     lockfile::Lockfile,
     sync::TargetBackend,
@@ -38,6 +39,8 @@ struct InputState {
     input_prefix: PathBuf,
     seen_hashes: Arc<Mutex<HashMap<Hash, PathBuf>>>,
     bleed: bool,
+    project_dir: PathBuf,
+    fbx_animations: Option<Glob>,
 }
 
 pub async fn walk(params: Params, config: &Config, tx: &UnboundedSender<super::Event>) {
@@ -52,6 +55,8 @@ pub async fn walk(params: Params, config: &Config, tx: &UnboundedSender<super::E
             input_prefix: input_prefix.clone(),
             seen_hashes: Arc::new(Mutex::new(HashMap::new())),
             bleed: input.bleed,
+            project_dir: config.project_dir.clone(),
+            fbx_animations: input.fbx_animations.clone(),
         });
 
         let mut join_set = JoinSet::new();
@@ -120,7 +125,19 @@ async fn process_entry(
 
     let data = fs::read(path).await?;
 
-    let mut asset = Asset::new(rel_path.clone(), data.into()).context("Failed to create asset")?;
+    let is_fbx_animation = rel_path.extension() == Some("fbx")
+        && state.fbx_animations.as_ref().is_some_and(|glob| {
+            path.strip_prefix(&state.project_dir)
+                .is_ok_and(|project_path| glob.is_match(project_path))
+        });
+
+    let mut asset = if is_fbx_animation {
+        let rel_path = rel_path.clone();
+        tokio::task::spawn_blocking(move || Asset::new_fbx_animation(rel_path, data.into())).await?
+    } else {
+        Asset::new(rel_path.clone(), data.into())
+    }
+    .context("Failed to create asset")?;
 
     let lockfile_entry = state
         .params

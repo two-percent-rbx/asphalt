@@ -2,7 +2,7 @@ use crate::{
     config::WebAsset,
     hash::Hash,
     lockfile::LockfileEntry,
-    util::{alpha_bleed::alpha_bleed, svg::svg_to_png},
+    util::{alpha_bleed::alpha_bleed, fbx_animation::fbx_to_keyframe_sequence, svg::svg_to_png},
 };
 use anyhow::Context;
 use bytes::Bytes;
@@ -58,7 +58,7 @@ pub struct Asset {
     pub data: Bytes,
     pub ty: AssetType,
     pub ext: String,
-    /// The hash before processing
+    /// The hash before processing. For an FBX animation, the converted KeyframeSequence's
     pub hash: Hash,
     is_svg: bool,
 }
@@ -91,6 +91,24 @@ impl Asset {
             ext,
             hash,
             is_svg,
+        })
+    }
+
+    /// An FBX animation, converted into a KeyframeSequence. It's hashed after
+    /// the conversion, so a change to how it converts uploads it again.
+    pub fn new_fbx_animation(path: RelativePathBuf, data: Bytes) -> anyhow::Result<Self> {
+        let name = path.file_stem().context("File has no name")?;
+        let data =
+            fbx_to_keyframe_sequence(&data, name).context("Failed to convert the FBX animation")?;
+        let hash = Hash::new_from_bytes(&data);
+
+        Ok(Self {
+            path,
+            data: data.into(),
+            ty: AssetType::Animation,
+            ext: "rbxm".to_string(),
+            hash,
+            is_svg: false,
         })
     }
 
