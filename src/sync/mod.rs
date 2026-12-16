@@ -120,7 +120,7 @@ async fn sync_once(args: SyncArgs, mp: MultiProgress) -> anyhow::Result<()> {
                     Some(TargetBackend::Studio(backend::Studio::new(params).await?))
                 }
                 SyncTarget::Local { .. } => {
-                    Some(TargetBackend::Local(backend::Local::new(&config)?))
+                    Some(TargetBackend::Local(backend::Local::new(&config).await?))
                 }
             }
         },
@@ -223,12 +223,11 @@ async fn clean_local_folders(
 
         if any_failed {
             warn!("Some assets failed, so stale instances in input {input_name} are kept");
-            continue;
         }
 
         let expected: HashSet<RelativePathBuf> = written.into_keys().cloned().collect();
         let folder = config.project_dir.join(input.local_path(input_name));
-        backend::local::clean(&folder, &expected).await?;
+        backend::local::clean(&folder, &expected, any_failed).await?;
     }
 
     Ok(())

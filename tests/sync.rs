@@ -830,3 +830,124 @@ fn local_watch_syncs_again_on_change() {
     child.kill().unwrap();
     child.wait().unwrap();
 }
+
+#[test]
+fn local_keeps_files_it_did_not_write() {
+    let project = Project::new();
+    project.write_config(local_config());
+    let animation = project.add_file_at("input/animations/prime.fbx", "fbx/prime.fbx");
+
+    project.run().args(["sync", "local"]).assert().success();
+
+    let folder = project.dir.child("output/assets_local");
+    let handmade = folder.child("animations/handmade.rbxm");
+    handmade.write_str("not asphalt's").unwrap();
+    fs::remove_file(animation.path()).unwrap();
+
+    project.run().args(["sync", "local"]).assert().success();
+
+    folder
+        .child("animations/prime.rbxm")
+        .assert(predicate::path::missing());
+    handmade.assert("not asphalt's");
+}
+
+#[test]
+fn local_refuses_a_folder_of_models_it_did_not_write() {
+    let project = Project::new();
+    project.write_config(local_config());
+    project.add_file_at("input/animations/prime.fbx", "fbx/prime.fbx");
+    let handmade = project
+        .dir
+        .child("output/assets_local/models/handmade.rbxm");
+    handmade.write_str("not asphalt's").unwrap();
+
+    project
+        .run()
+        .args(["sync", "local"])
+        .assert()
+        .failure()
+        .stderr(contains("no .asphalt-local.json"));
+
+    handmade.assert("not asphalt's");
+    project
+        .dir
+        .child("output/assets_local/animations")
+        .assert(predicate::path::missing());
+}
+
+#[test]
+fn local_does_not_overwrite_a_file_it_did_not_write() {
+    let project = Project::new();
+    project.write_config(local_config());
+
+    project.run().args(["sync", "local"]).assert().success();
+
+    project.add_file_at("input/animations/prime.fbx", "fbx/prime.fbx");
+    let handmade = project
+        .dir
+        .child("output/assets_local/animations/prime.rbxm");
+    handmade.write_str("not asphalt's").unwrap();
+
+    project
+        .run()
+        .args(["sync", "local"])
+        .assert()
+        .failure()
+        .stderr(contains("is in the way"));
+
+    handmade.assert("not asphalt's");
+}
+
+#[test]
+fn local_path_cannot_be_shared() {
+    let project = Project::new();
+    project.write_config(toml! {
+        [creator]
+        type = "user"
+        id = 12345
+
+        [inputs.animations]
+        path = "animations/**/*"
+        output_path = "output"
+        local_path = "output/local"
+
+        [inputs.models]
+        path = "models/**/*"
+        output_path = "output"
+        local_path = "output/local/models"
+    });
+
+    project
+        .run()
+        .args(["sync", "local"])
+        .assert()
+        .failure()
+        .stderr(contains("can't overlap the local_path of input"));
+}
+
+#[test]
+fn local_path_cannot_overlap_another_input() {
+    let project = Project::new();
+    project.write_config(toml! {
+        [creator]
+        type = "user"
+        id = 12345
+
+        [inputs.animations]
+        path = "animations/**/*"
+        output_path = "output"
+        local_path = "Models/generated"
+
+        [inputs.models]
+        path = "models/**/*.rbxm"
+        output_path = "output"
+    });
+
+    project
+        .run()
+        .args(["sync", "local"])
+        .assert()
+        .failure()
+        .stderr(contains("can't overlap the path of input models"));
+}

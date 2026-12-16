@@ -159,7 +159,7 @@ output_path = "src/shared"
 -	`fbx_animations`: glob (optional)
 	-	A glob pattern, matched like `path`, for the FBX files in this input that are animations. Asphalt converts each into a KeyframeSequence and uploads it as an animation. See [FBX animations](#fbx-animations). Other FBX files upload as models.
 -	`local_path`: string (optional)
-	-	The directory, relative to the project, that `asphalt sync local` writes this input's animations and models to. Defaults to `<output_path>/<input name>_local`. See [Local sync](#local-sync).
+	-	The directory, relative to the project, that `asphalt sync local` writes this input's animations and models to. Defaults to `<output_path>/<input name>_local`. It can't overlap any input's `path`, another input's `local_path`, or hold an `output_path`. See [Local sync](#local-sync).
 
 #### WebAsset
 
@@ -211,7 +211,11 @@ The lockfile keys an FBX animation by the KeyframeSequence it converts to, not b
 
 `asphalt sync local` lets a game use its assets in Studio before they're uploaded. It needs no API key, uploads nothing and doesn't change `asphalt.lock.toml`.
 
-Every asset that can be an instance is processed as `cloud` would process it, then written as a binary `.rbxm` to the input's local folder, in folders that mirror the input's paths. These are animations (`.rbxm` and `.rbxmx` KeyframeSequences and CurveAnimations, and [FBX animations](#fbx-animations), converted) and Roblox models (`.rbxm` and `.rbxmx`). Each file is named `<stem>.rbxm`, and its one root instance is renamed to `<stem>`, so Rojo serves `assets/animations/run.fbx` as `animations/run` under the folder. A model must have exactly one root instance. A file is only written when its bytes change, so Rojo doesn't resend everything on each run, and `.rbxm` files in the folder that no input file wrote are deleted, along with the folders that leaves empty. Nothing outside the folder is written or deleted. The folder can't be the project directory, hold `output_path`, or overlap the input's `path`.
+Every asset that can be an instance is processed as `cloud` would process it, then written as a binary `.rbxm` to the input's local folder, in folders that mirror the input's paths. These are animations (`.rbxm` and `.rbxmx` KeyframeSequences and CurveAnimations, and [FBX animations](#fbx-animations), converted) and Roblox models (`.rbxm` and `.rbxmx`). Each file is named `<stem>.rbxm`, and its one root instance is renamed to `<stem>`, so Rojo serves `assets/animations/run.fbx` as `animations/run` under the folder. A model must have exactly one root instance. A file is only written when its bytes change, so Rojo doesn't resend everything on each run.
+
+Asphalt lists the files it wrote in the folder's `.asphalt-local.json`. A listed file whose input file is gone is deleted, along with the folders that leaves empty. Files it didn't write are never deleted or overwritten: it refuses to replace one that's in the way, and refuses a folder that holds `.rbxm` files but no `.asphalt-local.json`, so point `local_path` at a new or empty folder. Nothing outside the folder is written or deleted.
+
+The folder can't be the project directory, hold any input's `output_path`, overlap any input's `path` (so `cloud` never uploads what `local` writes), or overlap another input's `local_path`. Paths are compared ignoring case.
 
 The generated code finds those instances from the generated module, under the same keys as `cloud`, typed as `KeyframeSequence`, `CurveAnimation`, `Model`, `Folder` or `Instance` by the root's class. Assets that can't be instances (sounds, images, videos, meshes) keep the ids in the lockfile. One that hasn't been uploaded is left out of the generated code, with a warning.
 
