@@ -939,7 +939,7 @@ fn local_deletes_a_stale_generated_file_before_it_writes_the_module() {
 }
 
 #[test]
-fn local_uses_the_lockfile_id_outside_studio() {
+fn local_ignores_the_lockfile_ids_of_instances() {
     let project = Project::new();
     let mut config = local_config();
     config.insert(
