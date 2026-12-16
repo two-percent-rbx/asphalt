@@ -13,6 +13,7 @@ use std::{
     collections::{BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
 };
+use tokio::sync::Mutex;
 use walkdir::WalkDir;
 
 /// Lists the files Asphalt wrote to a local folder, which are the only ones
@@ -38,8 +39,9 @@ pub struct Local {
 
 struct LocalFolder {
     path: PathBuf,
-    /// The files the manifest listed when the sync started
-    owned: BTreeSet<RelativePathBuf>,
+    /// The files the manifest lists, which each file is added to before it's
+    /// written, so one written by a sync that stops early is still Asphalt's
+    listed: Mutex<BTreeSet<RelativePathBuf>>,
 }
 
 impl Local {
@@ -64,10 +66,16 @@ impl Local {
                 input.name,
                 path.display()
             );
-            let owned = claim_folder(&path)
+            let listed = claim_folder(&path)
                 .await
                 .with_context(|| format!("Can't use the local_path of input {}", input.name))?;
-            folders.insert(input.name.to_string(), LocalFolder { path, owned });
+            folders.insert(
+                input.name.to_string(),
+                LocalFolder {
+                    path,
+                    listed: Mutex::new(listed),
+                },
+            );
         }
 
         Ok(Self { folders })
@@ -107,17 +115,21 @@ impl Local {
         let path = asset.path.with_extension("rbxm");
         let target = path.to_logical_path(&folder.path);
 
-        if !folder.owned.contains(&path)
-            && let Ok(existing) = fs::read(&target).await
-            && existing != data
-        {
-            bail!(
-                "{} is in the way: Asphalt didn't write it, so it won't overwrite it",
-                target.display()
-            );
+        let mut listed = folder.listed.lock().await;
+        if !listed.contains(&path) {
+            if let Ok(existing) = fs::read(&target).await
+                && existing != data
+            {
+                bail!(
+                    "{} is in the way: Asphalt didn't write it, so it won't overwrite it",
+                    target.display()
+                );
+            }
+            listed.insert(path.clone());
+            write_manifest(&folder.path, &listed).await?;
         }
-
         write_if_changed(&target, &data).await?;
+        drop(listed);
 
         Ok(Some(AssetRef::Local(LocalInstance { path, type_name })))
     }

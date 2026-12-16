@@ -1103,3 +1103,50 @@ fn local_does_not_delete_through_a_link_out_of_its_folder() {
 
     victim.assert("not asphalt's");
 }
+
+#[test]
+fn local_owns_files_written_by_a_sync_that_stopped() {
+    let converted = {
+        let project = Project::new();
+        project.write_config(local_config());
+        project.add_file_at("input/animations/prime.fbx", "fbx/prime.fbx");
+        project.run().args(["sync", "local"]).assert().success();
+        fs::read(
+            project
+                .dir
+                .child("output/assets_local/animations/prime.rbxm"),
+        )
+        .unwrap()
+    };
+
+    let project = Project::new();
+    project.write_config(local_config());
+    let animation = project.add_file_at("input/animations/prime.fbx", "fbx/prime.fbx");
+    let copy = project.dir.child("input/animations/prime.rbxm");
+    copy.write_binary(&converted).unwrap();
+
+    // Both write the same bytes to animations/prime.rbxm, then the sync stops
+    // before it cleans the folder.
+    project
+        .run()
+        .args(["sync", "local"])
+        .assert()
+        .failure()
+        .stderr(contains("are both written to animations/prime.rbxm"));
+
+    let folder = project.dir.child("output/assets_local");
+    folder
+        .child(".asphalt-local")
+        .assert(contains("\"animations/prime.rbxm\""));
+
+    fs::remove_file(animation.path()).unwrap();
+    add_models(&project);
+    fs::copy(project.dir.child("input/models/tool.rbxm"), copy.path()).unwrap();
+
+    project.run().args(["sync", "local"]).assert().success();
+
+    assert_eq!(
+        read_root(&folder.child("animations/prime.rbxm")),
+        ("Model".into(), "prime".into())
+    );
+}
