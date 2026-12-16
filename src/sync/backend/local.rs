@@ -131,7 +131,11 @@ impl Local {
         write_if_changed(&target, &data).await?;
         drop(listed);
 
-        Ok(Some(AssetRef::Local(LocalInstance { path, type_name })))
+        Ok(Some(AssetRef::Local(LocalInstance {
+            path,
+            type_name,
+            asset_id: lockfile_entry.map(|entry| entry.asset_id),
+        })))
     }
 }
 

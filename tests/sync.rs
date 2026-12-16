@@ -577,7 +577,7 @@ fn local_writes_instances_named_after_their_files() {
         .dir
         .child("output/assets.luau")
         .assert(contains(
-            "local local_root = (script.Parent :: Instance):WaitForChild(\"assets_local\")",
+            "local instance: Instance = (script.Parent :: Instance):WaitForChild(\"assets_local\")",
         ))
         .assert(contains(
             "[\"animations/prime.fbx\"] = find({ \"animations\", \"prime\" }) :: KeyframeSequence,",
@@ -629,6 +629,64 @@ fn local_keeps_the_keys_of_cloud() {
 }
 
 #[test]
+fn local_uses_the_lockfile_id_outside_studio() {
+    let project = Project::new();
+    let mut config = local_config();
+    config.insert(
+        "codegen".into(),
+        toml! {
+            style = "nested"
+            strip_extensions = true
+            typescript = true
+        }
+        .into(),
+    );
+    project.write_config(config);
+    project.add_file_at("input/animations/prime.fbx", "fbx/prime.fbx");
+    add_models(&project);
+    project
+        .run()
+        .args(["sync", "--api-key", "test"])
+        .assert()
+        .success();
+    let lockfile = fs::read(project.dir.child("asphalt.lock.toml")).unwrap();
+    let cloud_code = fs::read_to_string(project.dir.child("output/assets.luau")).unwrap();
+    let id = cloud_code
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("prime = "))
+        .unwrap()
+        .trim_end_matches(',');
+
+    project
+        .dir
+        .child("input/models/new.rbxmx")
+        .write_str(&MODEL_XML.replace("Handle", "Blade"))
+        .unwrap();
+    project.run().args(["sync", "local"]).assert().success();
+
+    project
+        .dir
+        .child("output/assets.luau")
+        .assert(contains(
+            "local is_studio = game:GetService(\"RunService\"):IsStudio()",
+        ))
+        .assert(contains(format!(
+            "prime = if is_studio then find({{ \"animations\", \"prime\" }}) :: KeyframeSequence else {id},"
+        )))
+        .assert(contains("hero = if is_studio then find({ \"models\", \"hero\" }) :: Model else \"rbxassetid://"))
+        .assert(contains("new = find({ \"models\", \"new\" }) :: Model,"));
+    project
+        .dir
+        .child("output/assets.d.ts")
+        .assert(contains("prime: KeyframeSequence | string"))
+        .assert(contains("new: Model\n"));
+    assert_eq!(
+        fs::read(project.dir.child("asphalt.lock.toml")).unwrap(),
+        lockfile
+    );
+}
+
+#[test]
 fn local_keeps_lockfile_ids_for_other_assets() {
     let project = Project::new();
     project.write_config(local_config());
@@ -667,7 +725,7 @@ fn local_keeps_lockfile_ids_for_other_assets() {
         .child("output/assets.luau")
         .assert(contains("[\"sounds/hit.ogg\"] = \"rbxassetid://777\""))
         .assert(contains("new.ogg").not())
-        .assert(contains("local_root").not());
+        .assert(contains("local function find").not());
 
     project
         .dir
@@ -769,7 +827,7 @@ fn local_path_is_configurable() {
         .child("local/assets/animations/prime.rbxm")
         .assert(predicate::path::exists());
     project.dir.child("output/assets.luau").assert(contains(
-        "local local_root = ((script.Parent :: Instance).Parent :: Instance):WaitForChild(\"local\"):WaitForChild(\"assets\")",
+        "local instance: Instance = ((script.Parent :: Instance).Parent :: Instance):WaitForChild(\"local\"):WaitForChild(\"assets\")",
     ));
 }
 
