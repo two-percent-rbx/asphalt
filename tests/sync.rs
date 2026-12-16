@@ -866,6 +866,7 @@ fn local_watch_syncs_again_on_change() {
             .args(["sync", "local", "--watch"])
             .current_dir(project.dir.path())
             .env("ASPHALT_TEST", "true")
+            .env("ASPHALT_CONTENT_PATH", project.content.path())
             .env_remove("ASPHALT_API_KEY")
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -1301,7 +1302,7 @@ fn local_writes_images_to_the_content_folder() {
     let project = Project::new();
     project.write_config(local_config());
     let uploaded = project.add_file_at("input/images/icon.png", "test1.png");
-    let new = project.add_file_at("input/images/new.png", "test2.jpg");
+    project.add_file_at("input/images/new.png", "test2.jpg");
 
     let mut table = toml::Table::new();
     table.insert("version".into(), 2.into());
@@ -1322,15 +1323,13 @@ fn local_writes_images_to_the_content_folder() {
 
     project.run().args(["sync", "local"]).assert().success();
 
-    assert_eq!(content_files(&project), {
-        let mut names = vec![
-            format!("{}.png", hash(&uploaded)),
-            format!("{}.png", hash(&new)),
-        ];
-        names.sort();
-        names
-    });
     let folder = content_folder(&project);
+    let names = content_files(&project);
+    assert_eq!(names.len(), 2);
+    for name in &names {
+        let hash = blake3::hash(&fs::read(folder.join(name)).unwrap()).to_string();
+        assert_eq!(name, &format!("{hash}.png"));
+    }
     let folder_name = folder.file_name().unwrap().to_string_lossy().to_string();
     assert!(folder_name.starts_with(".asphalt-"));
 
@@ -1338,12 +1337,11 @@ fn local_writes_images_to_the_content_folder() {
         .dir
         .child("output/assets.luau")
         .assert(contains(format!(
-            "[\"images/icon.png\"] = if is_studio then \"rbxasset://{folder_name}/{}.png\" else \"rbxassetid://555\",",
-            hash(&uploaded)
+            "[\"images/icon.png\"] = if is_studio then \"rbxasset://{folder_name}/"
         )))
+        .assert(contains(".png\" else \"rbxassetid://555\","))
         .assert(contains(format!(
-            "[\"images/new.png\"] = \"rbxasset://{folder_name}/{}.png\",",
-            hash(&new)
+            "[\"images/new.png\"] = \"rbxasset://{folder_name}/"
         )));
 }
 
@@ -1351,11 +1349,12 @@ fn local_writes_images_to_the_content_folder() {
 fn local_deletes_stale_content_files_and_keeps_others() {
     let project = Project::new();
     project.write_config(local_config());
-    let kept = project.add_file_at("input/images/keep.png", "test1.png");
+    project.add_file_at("input/images/keep.png", "test1.png");
     let removed = project.add_file_at("input/images/gone.png", "test2.jpg");
 
     project.run().args(["sync", "local"]).assert().success();
-    assert_eq!(content_files(&project).len(), 2);
+    let before = content_files(&project);
+    assert_eq!(before.len(), 2);
 
     let folder = content_folder(&project);
     fs::write(folder.join("mine.txt"), "not asphalt's").unwrap();
@@ -1363,10 +1362,14 @@ fn local_deletes_stale_content_files_and_keeps_others() {
     fs::remove_file(removed.path()).unwrap();
     project.run().args(["sync", "local"]).assert().success();
 
-    assert_eq!(
-        content_files(&project),
-        vec![format!("{}.png", hash(&kept)), "mine.txt".to_string()]
-    );
+    let after = content_files(&project);
+    assert_eq!(after.len(), 2);
+    assert!(after.contains(&"mine.txt".to_string()));
+    let kept = after.iter().find(|name| *name != "mine.txt").unwrap();
+    assert!(before.contains(kept));
+    let manifest = fs::read_to_string(folder.join(".asphalt-local")).unwrap();
+    assert!(manifest.contains(kept.as_str()));
+    assert_eq!(manifest.matches(".png").count(), 1);
 }
 
 #[test]
@@ -1419,4 +1422,19 @@ fn local_warns_when_the_content_folder_is_missing() {
         .child("output/assets_local/models/hero.rbxm")
         .assert(predicate::path::exists());
     assert!(!project.content.path().join("missing").exists());
+}
+
+#[test]
+fn local_refuses_to_find_the_real_content_folder_in_tests() {
+    let project = Project::new();
+    project.write_config(local_config());
+    project.add_file_at("input/images/icon.png", "test1.png");
+
+    project
+        .run()
+        .env_remove("ASPHALT_CONTENT_PATH")
+        .args(["sync", "local"])
+        .assert()
+        .failure()
+        .stderr(contains("ASPHALT_CONTENT_PATH must be set in tests"));
 }

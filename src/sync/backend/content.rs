@@ -1,6 +1,9 @@
 use super::local::{self, FileKind, MANIFEST_NAME};
-use crate::asset::{Asset, ContentFile};
-use anyhow::Context;
+use crate::{
+    asset::{Asset, ContentFile},
+    hash::Hash,
+};
+use anyhow::{Context, bail};
 use fs_err::tokio as fs;
 use log::{info, warn};
 use relative_path::RelativePathBuf;
@@ -12,7 +15,7 @@ use std::{
 };
 use tokio::sync::Mutex;
 
-/// Names Studio's content folder, for a machine without Studio and for tests.
+/// Names Studio's content folder, before any lookup, for a machine without Studio and for tests.
 pub const CONTENT_PATH_ENV: &str = "ASPHALT_CONTENT_PATH";
 
 /// The project's own folder in Studio's content folder, where `sync local`
@@ -33,16 +36,21 @@ struct Claimed {
 impl ContentFolder {
     /// The project's folder in Studio's content folder, or `None` with a
     /// warning when that isn't found.
-    pub fn locate(project_dir: &Path) -> Option<Self> {
-        let content_path = match env::var_os(CONTENT_PATH_ENV) {
-            Some(path) => PathBuf::from(path),
-            None => match RobloxStudio::locate() {
-                Ok(studio) => studio.content_path().to_path_buf(),
+    pub fn locate(project_dir: &Path) -> anyhow::Result<Option<Self>> {
+        let override_path = env::var_os(CONTENT_PATH_ENV).map(PathBuf::from);
+        if override_path.is_none() && env::var_os("ASPHALT_TEST").is_some() {
+            bail!("{CONTENT_PATH_ENV} must be set in tests, so they don't write to Studio");
+        }
+
+        let content_path = match override_path {
+            Some(path) => path,
+            None => match studio_content_path() {
+                Ok(path) => path,
                 Err(err) => {
                     warn!(
-                        "Studio's content folder wasn't found ({err}), so assets other than instances aren't written for Studio"
+                        "Studio's content folder wasn't found ({err:#}), so assets other than instances aren't written for Studio"
                     );
-                    return None;
+                    return Ok(None);
                 }
             },
         };
@@ -51,8 +59,9 @@ impl ContentFolder {
                 "Studio's content folder {} doesn't exist, so assets other than instances aren't written for Studio",
                 content_path.display()
             );
-            return None;
+            return Ok(None);
         }
+        info!("Studio's content folder: {}", content_path.display());
 
         let name = folder_name(project_dir);
         let path = content_path.join(&name);
@@ -60,11 +69,11 @@ impl ContentFolder {
             "Assets other than instances will be written to: {}",
             path.display()
         );
-        Some(Self {
+        Ok(Some(Self {
             path,
             name,
             claimed: Mutex::new(None),
-        })
+        }))
     }
 
     pub fn path(&self) -> &Path {
@@ -74,7 +83,11 @@ impl ContentFolder {
     /// Writes the asset under a name made from its hash, so a changed asset is
     /// a new file and an unchanged one isn't written again.
     pub async fn write(&self, asset: &Asset) -> anyhow::Result<ContentFile> {
-        let file = RelativePathBuf::from(format!("{}.{}", asset.hash, asset.ext));
+        let file = RelativePathBuf::from(format!(
+            "{}.{}",
+            Hash::new_from_bytes(&asset.data),
+            asset.ext
+        ));
 
         let mut claimed = self.claimed.lock().await;
         if claimed.is_none() {
@@ -119,6 +132,30 @@ pub async fn clean(
     local::clean(folder, FileKind::Content, expected, should_keep_stale).await
 }
 
+/// The `content` folder of the installed Studio. On Windows that is the one
+/// beside the Studio the launcher registered, as the version folder
+/// `roblox_install` reads may be an old one.
+fn studio_content_path() -> anyhow::Result<PathBuf> {
+    #[cfg(windows)]
+    {
+        use winreg::{RegKey, enums::HKEY_CURRENT_USER};
+
+        let client = RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey("Software\\Roblox Corporation\\Environments\\roblox-studio")
+            .and_then(|key| key.get_value::<String, _>("clientExe"));
+        if let Ok(client) = client
+            && let Some(content) = Path::new(&client)
+                .parent()
+                .map(|install| install.join("content"))
+                .filter(|content| content.is_dir())
+        {
+            return Ok(content);
+        }
+    }
+
+    Ok(RobloxStudio::locate()?.content_path().to_path_buf())
+}
+
 /// A name that tells projects apart in the shared content folder: the
 /// directory's name, and a hash of its path in case two share a name.
 fn folder_name(project_dir: &Path) -> String {
@@ -132,7 +169,28 @@ fn folder_name(project_dir: &Path) -> String {
         .to_lowercase()
         .split_whitespace()
         .collect::<Vec<_>>()
-        .join("-");
+        .join("-")
+        .chars()
+        .filter(|char| char.is_ascii_alphanumeric() || matches!(char, '_' | '-'))
+        .collect::<String>();
     let hash = blake3::hash(project_dir.to_string_lossy().as_bytes()).to_hex();
     format!(".asphalt-{name}-{}", &hash[..8])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::folder_name;
+    use std::path::Path;
+
+    #[test]
+    fn folder_name_keeps_only_path_safe_characters() {
+        let name = folder_name(Path::new("/projects/My \"Game\" ünï:v2"));
+        let project = name
+            .strip_prefix(".asphalt-")
+            .unwrap()
+            .rsplit_once('-')
+            .unwrap()
+            .0;
+        assert_eq!(project, "my-game-nv2");
+    }
 }

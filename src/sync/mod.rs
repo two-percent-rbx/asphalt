@@ -89,9 +89,11 @@ async fn sync_once(args: SyncArgs, mp: MultiProgress) -> anyhow::Result<()> {
         db
     });
 
-    let content = matches!(target, SyncTarget::Local { .. })
-        .then(|| backend::ContentFolder::locate(&config.project_dir))
-        .flatten();
+    let content = if matches!(target, SyncTarget::Local { .. }) {
+        backend::ContentFolder::locate(&config.project_dir)?
+    } else {
+        None
+    };
     let content_path = content.as_ref().map(|content| content.path().to_path_buf());
 
     let (event_tx, event_rx) = mpsc::unbounded_channel::<Event>();

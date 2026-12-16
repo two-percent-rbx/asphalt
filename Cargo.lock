@@ -178,6 +178,7 @@ dependencies = [
  "tokio",
  "toml",
  "walkdir",
+ "winreg",
 ]
 
 [[package]]
