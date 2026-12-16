@@ -28,19 +28,12 @@ fn main() -> anyhow::Result<()> {
         .and_then(|stem| stem.to_str())
         .context("Input has no file name")?;
     let data = std::fs::read(input).with_context(|| format!("Failed to read {input}"))?;
-    let rbxm = keyframe_fbx::fbx_to_keyframe_sequence(&data, name)
-        .with_context(|| format!("Failed to convert {input}"))?;
-
     let bytes = if output.ends_with(".rbxmx") {
-        let dom = rbx_binary::from_reader(rbxm.as_slice())
-            .context("Failed to read the converted KeyframeSequence")?;
-        let mut xml = Vec::new();
-        rbx_xml::to_writer_default(&mut xml, &dom, dom.root().children())
-            .context("Failed to write the KeyframeSequence as XML")?;
-        xml
+        keyframe_fbx::fbx_to_keyframe_sequence_xml(&data, name)
     } else {
-        rbxm
-    };
+        keyframe_fbx::fbx_to_keyframe_sequence(&data, name)
+    }
+    .with_context(|| format!("Failed to convert {input}"))?;
     std::fs::write(output, bytes).with_context(|| format!("Failed to write {output}"))?;
     Ok(())
 }
