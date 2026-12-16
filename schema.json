@@ -106,7 +106,7 @@
           "default": true
         },
         "fbx_animations": {
-          "description": "A glob pattern, like `path`, for the FBX files in this input that are animations. They're converted into KeyframeSequences and uploaded as animations. Other FBX files are built into Model instances, written to the folder module by both `sync local` and `sync cloud`",
+          "description": "A glob pattern, like `path`, for the FBX files in this input that are animations. They're converted into KeyframeSequences and uploaded as animations. Other FBX files are built into Model instances, written to the folder module by both `sync local` and `sync cloud`. One that can't be built, such as an animation left out of this pattern, is warned about and stays its uploaded id",
           "type": [
             "string",
             "null"
