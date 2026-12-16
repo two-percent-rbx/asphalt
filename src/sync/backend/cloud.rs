@@ -12,8 +12,9 @@ use crate::{
 };
 use anyhow::{Context, bail};
 use bytes::Bytes;
-use log::{info, warn};
-use std::{env, fmt};
+use log::{debug, info, warn};
+use std::{collections::HashMap, env, fmt, hash::Hash as StdHash, sync::Arc};
+use tokio::sync::{Mutex, OnceCell};
 
 /// Uploads each asset. An FBX model is then built with rbx-fbx, its parts
 /// given the meshes Roblox made of the upload, and written to the input's
@@ -23,6 +24,19 @@ pub struct Cloud {
     /// The folder modules, or why they can't be used, which only matters
     /// once a model is written
     folders: Result<InstanceFolders, String>,
+    /// The id of each asset uploaded this sync, by input and hash, so FBX
+    /// models with the same bytes, which aren't deduplicated, upload once
+    uploads: Mutex<HashMap<(String, Hash), Arc<OnceCell<u64>>>>,
+    /// What Roblox made of each uploaded model downloaded this sync, by id
+    downloads: Mutex<HashMap<u64, Arc<OnceCell<model::RobloxParts>>>>,
+}
+
+/// The cell for `key`, made empty the first time it's asked for.
+async fn cell<K: Eq + StdHash, V>(
+    cells: &Mutex<HashMap<K, Arc<OnceCell<V>>>>,
+    key: K,
+) -> Arc<OnceCell<V>> {
+    cells.lock().await.entry(key).or_default().clone()
 }
 
 /// What a sync gives an asset: its reference in the generated code, and what
@@ -61,6 +75,8 @@ impl Cloud {
                 params.expected_price,
             ),
             folders: InstanceFolders::new(config).map_err(|err| format!("{err:#}")),
+            uploads: Mutex::new(HashMap::new()),
+            downloads: Mutex::new(HashMap::new()),
         })
     }
 
@@ -72,10 +88,19 @@ impl Cloud {
     ) -> anyhow::Result<Synced> {
         let lockfile_entry = match lockfile_entry {
             Some(entry) => entry.clone(),
-            None => match self.client.upload(asset).await {
-                Ok(id) => LockfileEntry::new(id),
-                Err(err) => bail!("Failed to upload asset: {err:?}"),
-            },
+            None => {
+                let upload = cell(&self.uploads, (input_name.to_string(), asset.hash)).await;
+                let uploaded = upload
+                    .get_or_try_init(|| async {
+                        debug!("Uploading {}", asset.path);
+                        self.client.upload(asset).await
+                    })
+                    .await;
+                match uploaded {
+                    Ok(id) => LockfileEntry::new(*id),
+                    Err(err) => bail!("Failed to upload asset: {err:?}"),
+                }
+            }
         };
 
         if !asset.is_fbx_model() {
@@ -123,24 +148,27 @@ impl Cloud {
 
         if !model::has_every_part(&model, &lockfile_entry.parts) {
             let asset_id = lockfile_entry.asset_id;
-            info!(
-                "Downloading what Roblox made of {} ({asset_id})",
-                asset.path
-            );
-            let data = if env::var("ASPHALT_TEST").is_ok() {
-                stand_in_roblox_model(asset).await?
-            } else {
-                self.client.download(asset_id).await?
-            };
-            let roblox = model::read_roblox_model(&data)?;
-            let matched = model::match_roblox_parts(&model, &roblox)?;
-            for name in &matched.turned {
-                warn!(
-                    "{}: Roblox's import turned part {name} where rbx-fbx didn't, or the reverse, so its mesh may show turned",
-                    asset.path
-                );
-            }
-            lockfile_entry.parts = matched.parts;
+            let download = cell(&self.downloads, asset_id).await;
+            let parts = download
+                .get_or_try_init(|| async {
+                    info!("Downloading what Roblox made of {} ({asset_id})", asset.path);
+                    let data = if env::var("ASPHALT_TEST").is_ok() {
+                        stand_in_roblox_model(asset).await?
+                    } else {
+                        self.client.download(asset_id).await?
+                    };
+                    let roblox = model::read_roblox_model(&data)?;
+                    let matched = model::match_roblox_parts(&model, &roblox)?;
+                    for name in &matched.turned {
+                        warn!(
+                            "{}: Roblox's import turned part {name} where rbx-fbx didn't, or the reverse, so its mesh may show turned",
+                            asset.path
+                        );
+                    }
+                    anyhow::Ok(matched.parts)
+                })
+                .await?;
+            lockfile_entry.parts = parts.clone();
         }
 
         model::apply_roblox_parts(&mut model, &lockfile_entry.parts)?;

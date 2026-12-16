@@ -2171,3 +2171,44 @@ fn cloud_does_not_write_through_a_folder_module_that_is_a_link_after_a_failure()
     victim.assert(original);
     outside.child("models").assert(predicate::path::missing());
 }
+
+#[test]
+fn cloud_uploads_and_downloads_a_duplicate_model_once() {
+    let project = Project::new();
+    project.write_config(local_config());
+    let source = project.add_file_at("input/models/watch.fbx", "fbx/rigged_watch.fbx");
+    project.add_file_at("input/models/spare.fbx", "fbx/rigged_watch.fbx");
+
+    let output = project
+        .run()
+        .args(["sync", "--api-key", "test", "-v"])
+        .assert()
+        .success()
+        .get_output()
+        .stderr
+        .clone();
+    let stderr = String::from_utf8_lossy(&output);
+    assert_eq!(stderr.matches("Uploading models/").count(), 1, "{stderr}");
+    assert_eq!(
+        stderr.matches("Downloading what Roblox made").count(),
+        1,
+        "{stderr}"
+    );
+
+    for name in ["watch", "spare"] {
+        assert_eq!(
+            read_root(
+                &project
+                    .dir
+                    .child(format!("output/assets/models/{name}.rbxm"))
+            ),
+            ("Model".into(), name.into())
+        );
+    }
+    project
+        .dir
+        .child("output/assets/init.luau")
+        .assert(contains("[\"models/watch.fbx\"] = models.watch :: Model,"))
+        .assert(contains("[\"models/spare.fbx\"] = models.spare :: Model,"));
+    assert!(lockfile_entry(&project, &source)["parts"].is_table());
+}
