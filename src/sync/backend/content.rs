@@ -114,7 +114,6 @@ impl ContentFolder {
         Ok(ContentFile {
             uri: format!("{}/{file}", self.name),
             file,
-            asset_id: None,
         })
     }
 }

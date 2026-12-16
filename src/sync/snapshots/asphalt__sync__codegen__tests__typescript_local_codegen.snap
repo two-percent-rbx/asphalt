@@ -16,7 +16,7 @@ declare const assets: {
 		hit: string
 	}
 	watch: {
-		prime: KeyframeSequence | string
+		prime: KeyframeSequence
 	}
 }
 

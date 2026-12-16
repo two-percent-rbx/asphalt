@@ -1,6 +1,6 @@
 use super::content::ContentFolder;
 use crate::{
-    asset::{Asset, AssetRef, ContentFile, LocalInstance},
+    asset::{Asset, AssetRef, LocalInstance},
     config::Config,
     lockfile::LockfileEntry,
 };
@@ -127,10 +127,7 @@ impl Local {
         if !asset.is_instance() {
             if let Some(content) = &self.content {
                 let file = content.write(asset).await?;
-                return Ok(Some(AssetRef::Content(ContentFile {
-                    asset_id: lockfile_entry.map(|entry| entry.asset_id),
-                    ..file
-                })));
+                return Ok(Some(AssetRef::Content(file)));
             }
             if lockfile_entry.is_none() {
                 warn!(
@@ -175,11 +172,7 @@ impl Local {
         .await?;
         drop(listed);
 
-        Ok(Some(AssetRef::Local(LocalInstance {
-            path,
-            type_name,
-            asset_id: lockfile_entry.map(|entry| entry.asset_id),
-        })))
+        Ok(Some(AssetRef::Local(LocalInstance { path, type_name })))
     }
 }
 

@@ -578,14 +578,10 @@ fn local_writes_instances_named_after_their_files() {
         .child("output/assets/init.luau")
         .assert(contains("WaitForChild").not())
         .assert(contains(
-            "[\"animations/prime.fbx\"] = script.animations.prime :: KeyframeSequence,",
+            "[\"animations/prime.fbx\"] = animations.prime :: KeyframeSequence,",
         ))
-        .assert(contains(
-            "[\"models/hero.rbxmx\"] = script.models.hero :: Model,",
-        ))
-        .assert(contains(
-            "[\"models/tool.rbxm\"] = script.models.tool :: Model,",
-        ));
+        .assert(contains("[\"models/hero.rbxmx\"] = models.hero :: Model,"))
+        .assert(contains("[\"models/tool.rbxm\"] = models.tool :: Model,"));
 }
 
 #[test]
@@ -609,9 +605,7 @@ fn local_keeps_the_keys_of_cloud() {
     project
         .dir
         .child("output/assets/init.luau")
-        .assert(contains(
-            "prime = script.animations.prime :: KeyframeSequence,",
-        ));
+        .assert(contains("prime = animations.prime :: KeyframeSequence,"));
     project
         .dir
         .child("output/assets/index.d.ts")
@@ -966,12 +960,6 @@ fn local_uses_the_lockfile_id_outside_studio() {
         .assert()
         .success();
     let lockfile = fs::read(project.dir.child("asphalt.lock.toml")).unwrap();
-    let cloud_code = fs::read_to_string(project.dir.child("output/assets.luau")).unwrap();
-    let id = cloud_code
-        .lines()
-        .find_map(|line| line.trim().strip_prefix("prime = "))
-        .unwrap()
-        .trim_end_matches(',');
 
     project
         .dir
@@ -983,20 +971,17 @@ fn local_uses_the_lockfile_id_outside_studio() {
     project
         .dir
         .child("output/assets/init.luau")
-        .assert(contains(
-            "local is_studio = game:GetService(\"RunService\"):IsStudio()",
-        ))
-        .assert(contains(format!(
-            "prime = if is_studio then script.animations.prime :: KeyframeSequence else {id},"
-        )))
-        .assert(contains(
-            "hero = if is_studio then script.models.hero :: Model else \"rbxassetid://",
-        ))
-        .assert(contains("new = script.models.new :: Model,"));
+        .assert(contains("local animations = script.animations\n"))
+        .assert(contains("local models = script.models\n"))
+        .assert(contains("prime = animations.prime :: KeyframeSequence,"))
+        .assert(contains("hero = models.hero :: Model,"))
+        .assert(contains("new = models.new :: Model,"))
+        .assert(contains("is_studio").not())
+        .assert(contains("rbxassetid").not());
     project
         .dir
         .child("output/assets/index.d.ts")
-        .assert(contains("prime: KeyframeSequence | string"))
+        .assert(contains("prime: KeyframeSequence\n"))
         .assert(contains("new: Model\n"));
     assert_eq!(
         fs::read(project.dir.child("asphalt.lock.toml")).unwrap(),
@@ -1036,11 +1021,10 @@ fn local_writes_other_assets_to_the_content_folder() {
     project
         .dir
         .child("output/assets/init.luau")
-        .assert(contains(
-            "[\"sounds/hit.ogg\"] = if is_studio then \"rbxasset://.asphalt-",
-        ))
-        .assert(contains(".ogg\" else \"rbxassetid://777\","))
+        .assert(contains("[\"sounds/hit.ogg\"] = \"rbxasset://.asphalt-"))
         .assert(contains("[\"sounds/new.ogg\"] = \"rbxasset://.asphalt-"))
+        .assert(contains("is_studio").not())
+        .assert(contains("rbxassetid").not())
         .assert(contains("script.").not());
 
     project
@@ -1145,7 +1129,7 @@ fn local_writes_a_folder_module_named_by_the_output_basename() {
     project
         .dir
         .child("output/generated/init.luau")
-        .assert(contains("script.animations.prime :: KeyframeSequence"));
+        .assert(contains("animations.prime :: KeyframeSequence"));
     project
         .dir
         .child("output/generated/.asphalt-local")
@@ -1170,7 +1154,7 @@ fn local_indexes_names_that_are_not_identifiers_by_brackets() {
         .dir
         .child("output/assets/init.luau")
         .assert(contains(
-            "\"animations/my-anims/end.fbx\"] = script.animations[\"my-anims\"][\"end\"] :: ",
+            "\"animations/my-anims/end.fbx\"] = animations[\"my-anims\"][\"end\"] :: ",
         ));
 }
 
@@ -1211,7 +1195,10 @@ fn local_watch_syncs_again_on_change() {
             .args(["sync", "local", "--watch"])
             .current_dir(project.dir.path())
             .env("ASPHALT_TEST", "true")
-            .env("ASPHALT_CONTENT_PATH", project.content.path())
+            .env(
+                "ASPHALT_CONTENT_PATH",
+                project.content.path().join("missing"),
+            )
             .env_remove("ASPHALT_API_KEY")
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -1669,9 +1656,10 @@ fn local_writes_images_to_the_content_folder() {
         .dir
         .child("output/assets/init.luau")
         .assert(contains(format!(
-            "[\"images/icon.png\"] = if is_studio then \"rbxasset://{folder_name}/"
+            "[\"images/icon.png\"] = \"rbxasset://{folder_name}/"
         )))
-        .assert(contains(".png\" else \"rbxassetid://555\","))
+        .assert(contains("is_studio").not())
+        .assert(contains("rbxassetid").not())
         .assert(contains(format!(
             "[\"images/new.png\"] = \"rbxasset://{folder_name}/"
         )));
@@ -1769,4 +1757,31 @@ fn local_refuses_to_find_the_real_content_folder_in_tests() {
         .assert()
         .failure()
         .stderr(contains("ASPHALT_CONTENT_PATH must be set in tests"));
+}
+
+#[test]
+fn local_uses_the_script_for_folder_names_that_cannot_be_locals() {
+    let project = Project::new();
+    project.write_config(local_config());
+    project
+        .dir
+        .child("input/end/one.rbxmx")
+        .write_str(MODEL_XML)
+        .unwrap();
+    project
+        .dir
+        .child("input/assets/two.rbxmx")
+        .write_str(MODEL_XML)
+        .unwrap();
+    project.add_file_at("input/animations/three.fbx", "fbx/prime.fbx");
+    project.run().args(["sync", "local"]).assert().success();
+    project
+        .dir
+        .child("output/assets/init.luau")
+        .assert(contains("= script[\"end\"].one :: "))
+        .assert(contains("= script.assets.two :: "))
+        .assert(contains("= animations.three :: "))
+        .assert(contains("local animations = script.animations\n"))
+        .assert(contains("local assets = script").not())
+        .assert(contains("local end").not());
 }
