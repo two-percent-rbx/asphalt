@@ -38,7 +38,7 @@ impl ContentFolder {
     /// warning when that isn't found.
     pub fn locate(project_dir: &Path) -> anyhow::Result<Option<Self>> {
         let override_path = env::var_os(CONTENT_PATH_ENV).map(PathBuf::from);
-        if override_path.is_none() && env::var_os("ASPHALT_TEST").is_some() {
+        if override_path.is_none() && env::var("ASPHALT_TEST").is_ok() {
             bail!("{CONTENT_PATH_ENV} must be set in tests, so they don't write to Studio");
         }
 
@@ -132,28 +132,64 @@ pub async fn clean(
     local::clean(folder, FileKind::Content, expected, should_keep_stale).await
 }
 
-/// The `content` folder of the installed Studio. On Windows that is the one
-/// beside the Studio the launcher registered, as the version folder
-/// `roblox_install` reads may be an old one.
+/// The `content` folder of the installed Studio. Where the launcher registered
+/// a Studio, that is its `content` folder, and if it has none there is no
+/// fallback, as `roblox_install` may name an old version folder Studio never
+/// reads. Without a registered Studio, it's the folder `roblox_install` finds.
 fn studio_content_path() -> anyhow::Result<PathBuf> {
-    #[cfg(windows)]
-    {
-        use winreg::{RegKey, enums::HKEY_CURRENT_USER};
+    select_content_path(registered_client(), || {
+        Ok(RobloxStudio::locate()?.content_path().to_path_buf())
+    })
+}
 
-        let client = RegKey::predef(HKEY_CURRENT_USER)
-            .open_subkey("Software\\Roblox Corporation\\Environments\\roblox-studio")
-            .and_then(|key| key.get_value::<String, _>("clientExe"));
-        if let Ok(client) = client
-            && let Some(content) = Path::new(&client)
-                .parent()
-                .map(|install| install.join("content"))
-                .filter(|content| content.is_dir())
-        {
-            return Ok(content);
-        }
+#[cfg(windows)]
+fn registered_client() -> Option<PathBuf> {
+    use winreg::{RegKey, enums::HKEY_CURRENT_USER};
+
+    RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey("Software\\Roblox Corporation\\Environments\\roblox-studio")
+        .and_then(|key| key.get_value::<String, _>("clientExe"))
+        .ok()
+        .map(PathBuf::from)
+}
+
+#[cfg(not(windows))]
+fn registered_client() -> Option<PathBuf> {
+    None
+}
+
+fn select_content_path(
+    client_exe: Option<PathBuf>,
+    find_install: impl FnOnce() -> anyhow::Result<PathBuf>,
+) -> anyhow::Result<PathBuf> {
+    if let Some(client_exe) = client_exe {
+        let content = client_exe
+            .parent()
+            .map(|install| install.join("content"))
+            .filter(|content| content.is_dir());
+        return content.with_context(|| {
+            format!(
+                "the registered Studio {} has no content folder beside it",
+                client_exe.display()
+            )
+        });
     }
 
-    Ok(RobloxStudio::locate()?.content_path().to_path_buf())
+    let content = find_install()?;
+    let has_studio = content.parent().is_some_and(|install| {
+        if cfg!(target_os = "macos") {
+            install.join("../MacOS/RobloxStudio").exists()
+        } else {
+            install.join("RobloxStudioBeta.exe").exists()
+        }
+    });
+    if !has_studio {
+        bail!(
+            "{} has no Studio beside it, so it's not an installed one",
+            content.display()
+        );
+    }
+    Ok(content)
 }
 
 /// A name that tells projects apart in the shared content folder: the
@@ -179,8 +215,56 @@ fn folder_name(project_dir: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::folder_name;
-    use std::path::Path;
+    use super::{folder_name, select_content_path};
+    use anyhow::bail;
+    use std::{fs, path::Path};
+
+    fn install(root: &Path, name: &str, has_content: bool, has_studio: bool) -> std::path::PathBuf {
+        let dir = root.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        if has_content {
+            fs::create_dir_all(dir.join("content")).unwrap();
+        }
+        if has_studio {
+            fs::write(dir.join("RobloxStudioBeta.exe"), "").unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn registered_studio_gives_its_content_folder() {
+        let root = assert_fs::TempDir::new().unwrap();
+        let dir = install(root.path(), "new", true, true);
+        let found = select_content_path(Some(dir.join("RobloxStudioBeta.exe")), || {
+            bail!("must not look further")
+        })
+        .unwrap();
+        assert_eq!(found, dir.join("content"));
+    }
+
+    #[test]
+    fn registered_studio_without_content_does_not_fall_back() {
+        let root = assert_fs::TempDir::new().unwrap();
+        let dir = install(root.path(), "new", false, true);
+        let old = install(root.path(), "old", true, true);
+        let result = select_content_path(Some(dir.join("RobloxStudioBeta.exe")), || {
+            Ok(old.join("content"))
+        });
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn found_install_needs_studio_beside_its_content() {
+        let root = assert_fs::TempDir::new().unwrap();
+        let stale = install(root.path(), "stale", true, false);
+        let live = install(root.path(), "live", true, true);
+        assert!(select_content_path(None, || Ok(stale.join("content"))).is_err());
+        assert_eq!(
+            select_content_path(None, || Ok(live.join("content"))).unwrap(),
+            live.join("content")
+        );
+        assert!(select_content_path(None, || bail!("not installed")).is_err());
+    }
 
     #[test]
     fn folder_name_keeps_only_path_safe_characters() {
