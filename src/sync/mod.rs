@@ -152,6 +152,9 @@ async fn sync_once(args: SyncArgs, mp: MultiProgress) -> anyhow::Result<()> {
     let results = collector_handle.await??;
 
     if matches!(target, SyncTarget::Cloud { dry_run: true }) {
+        if results.any_failed {
+            bail!("Some assets failed to sync")
+        }
         if results.new_count > 0 {
             bail!("Dry run: {} new assets would be synced", results.new_count)
         } else {

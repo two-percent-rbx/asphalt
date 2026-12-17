@@ -222,7 +222,7 @@ An FBX rbx-fbx can't build, such as a clip left out of `fbx_animations`, is warn
 A Roblox model whose meshes are already hosted on Roblox, saved from Studio as an `.rbxm` or `.rbxmx`, is wanted as an instance, not as an uploaded id. An input's `instance_models` is a glob, matched like `path`, and every Roblox model matching it is handled the same by `local` and `cloud`:
 
 - It's written as `<stem>.rbxm` to the input's folder module, as `local` writes any instance, with its one root instance renamed to `<stem>`. `assets/models/cinder.rbxm` is `models.cinder :: Model` in the generated code.
-- It's never uploaded, and has no entry in the lockfile; an entry its bytes had before is dropped from the lockfile by `cloud`.
+- It's never uploaded, and has no entry in the lockfile; an entry its bytes had before is dropped from the lockfile by `cloud`, unless a byte-identical model outside the glob in the same input still uses it.
 - `cloud` writes the folder module for an input with any, as it does for one with [FBX models](#fbx-models).
 
 ```toml

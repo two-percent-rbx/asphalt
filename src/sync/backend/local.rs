@@ -606,7 +606,7 @@ fn instance_file(data: &Bytes, is_xml: bool, name: &str) -> anyhow::Result<(Byte
     let roots = dom.root().children().to_vec();
     let [root] = roots[..] else {
         bail!(
-            "A model needs one root instance to be synced locally, but this one has {}",
+            "A model needs one root instance to be written as an instance, but this one has {}",
             roots.len()
         );
     };

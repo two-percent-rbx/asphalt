@@ -2368,3 +2368,77 @@ fn an_animation_matching_instance_models_is_refused() {
         "The refused animation was uploaded"
     );
 }
+
+fn copy_model(project: &Project, from: &str, to: &str) {
+    let bytes = fs::read(project.dir.child(from).path()).unwrap();
+    project.dir.child(to).write_binary(&bytes).unwrap();
+}
+
+#[test]
+fn identical_models_outside_the_glob_are_uploaded_not_written() {
+    let project = Project::new();
+    project.write_config(instance_models_config());
+    add_models(&project);
+    copy_model(&project, "input/models/tool.rbxm", "input/other/a.rbxm");
+    copy_model(&project, "input/models/tool.rbxm", "input/other/b.rbxm");
+
+    cloud_sync(&project).success();
+
+    let init = fs::read_to_string(project.dir.child("output/assets/init.luau").path()).unwrap();
+    assert!(init.contains("[\"models/tool.rbxm\"] = models.tool :: Model,"));
+    for name in ["other/a.rbxm", "other/b.rbxm"] {
+        assert!(
+            init.contains(&format!("[\"{name}\"] = \"rbxassetid://")),
+            "{name} isn't its uploaded id"
+        );
+    }
+    project
+        .dir
+        .child("output/assets/other")
+        .assert(predicate::path::missing());
+    assert!(lockfile_has(
+        &project,
+        &project.dir.child("input/models/tool.rbxm")
+    ));
+}
+
+#[test]
+fn many_identical_models_outside_the_glob_are_uploaded_not_written() {
+    let project = Project::new();
+    project.write_config(instance_models_config());
+    add_models(&project);
+    for index in 0..300 {
+        copy_model(
+            &project,
+            "input/models/tool.rbxm",
+            &format!("input/b/{index}.rbxm"),
+        );
+        copy_model(
+            &project,
+            "input/models/tool.rbxm",
+            &format!("input/z/{index}.rbxm"),
+        );
+    }
+
+    cloud_sync(&project).success();
+
+    let init = fs::read_to_string(project.dir.child("output/assets/init.luau").path()).unwrap();
+    assert!(init.contains("[\"z/299.rbxm\"] = \"rbxassetid://"));
+    assert!(init.contains("[\"b/0.rbxm\"] = \"rbxassetid://"));
+}
+
+#[test]
+fn cloud_dry_run_fails_when_a_file_is_refused() {
+    let project = Project::new();
+    let mut config = instance_models_config();
+    config["inputs"]["assets"]["instance_models"] = "input/**/*.fbx".into();
+    project.write_config(config);
+    project.add_file_at("input/animations/prime.fbx", "fbx/prime.fbx");
+
+    project
+        .run()
+        .args(["sync", "cloud", "--dry-run"])
+        .assert()
+        .failure()
+        .stderr(contains("matches instance_models"));
+}

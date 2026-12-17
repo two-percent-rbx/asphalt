@@ -91,12 +91,16 @@ pub async fn collect_events(
                     super::EventState::Synced { new } => {
                         if let Some(asset_ref) = asset_ref {
                             let key = (input_name.clone(), hash);
-                            hash_refs.insert(key.clone(), asset_ref.clone());
+                            let is_uploaded = matches!(asset_ref, AssetRef::Cloud(_));
+                            if is_uploaded {
+                                hash_refs.insert(key.clone(), asset_ref.clone());
+                            }
 
                             let source = input_sources.entry(input_name.clone()).or_default();
                             source.insert(rel_path.clone(), asset_ref.clone());
 
-                            if let Some(rel_paths) = pending_duplicates.remove(&key) {
+                            if is_uploaded && let Some(rel_paths) = pending_duplicates.remove(&key)
+                            {
                                 for rel_path in rel_paths {
                                     source.insert(rel_path, asset_ref.clone());
                                 }
