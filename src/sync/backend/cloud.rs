@@ -43,7 +43,8 @@ async fn cell<K: Eq + StdHash, V>(cells: &Cells<K, V>, key: K) -> Arc<OnceCell<V
 /// the lockfile keeps of it.
 pub struct Synced {
     pub asset_ref: AssetRef,
-    pub lockfile_entry: LockfileEntry,
+    /// None for an instance model, which isn't uploaded
+    pub lockfile_entry: Option<LockfileEntry>,
 }
 
 /// The context of an error after an asset was uploaded, which carries what the
@@ -86,6 +87,17 @@ impl Cloud {
         asset: &Asset,
         lockfile_entry: Option<&LockfileEntry>,
     ) -> anyhow::Result<Synced> {
+        if asset.is_instance_model {
+            let folders = match &self.folders {
+                Ok(folders) => folders,
+                Err(err) => bail!("{err}"),
+            };
+            return Ok(Synced {
+                asset_ref: folders.write_instance(input_name, asset).await?,
+                lockfile_entry: None,
+            });
+        }
+
         let lockfile_entry = match lockfile_entry {
             Some(entry) => entry.clone(),
             None => {
@@ -106,7 +118,7 @@ impl Cloud {
         if !asset.is_fbx_model() {
             return Ok(Synced {
                 asset_ref: AssetRef::Cloud(lockfile_entry.asset_id),
-                lockfile_entry,
+                lockfile_entry: Some(lockfile_entry),
             });
         }
 
@@ -119,7 +131,7 @@ impl Cloud {
                 );
                 return Ok(Synced {
                     asset_ref: AssetRef::Cloud(lockfile_entry.asset_id),
-                    lockfile_entry,
+                    lockfile_entry: Some(lockfile_entry),
                 });
             }
         };
@@ -177,7 +189,7 @@ impl Cloud {
             .await?;
         Ok(Synced {
             asset_ref,
-            lockfile_entry,
+            lockfile_entry: Some(lockfile_entry),
         })
     }
 }

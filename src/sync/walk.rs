@@ -41,6 +41,7 @@ struct InputState {
     bleed: bool,
     project_dir: PathBuf,
     fbx_animations: Option<Glob>,
+    instance_models: Option<Glob>,
 }
 
 pub async fn walk(params: Params, config: &Config, tx: &UnboundedSender<super::Event>) {
@@ -57,6 +58,7 @@ pub async fn walk(params: Params, config: &Config, tx: &UnboundedSender<super::E
             bleed: input.bleed,
             project_dir: config.project_dir.clone(),
             fbx_animations: input.fbx_animations.clone(),
+            instance_models: input.instance_models.clone(),
         });
 
         let mut join_set = JoinSet::new();
@@ -150,10 +152,22 @@ async fn process_entry(
     }
     .context("Failed to create asset")?;
 
-    let lockfile_entry = state
-        .params
-        .existing_lockfile
-        .get(&state.input_name, &asset.hash);
+    let is_instance_model = state.instance_models.as_ref().is_some_and(|glob| {
+        path.strip_prefix(&state.project_dir)
+            .is_ok_and(|project_path| glob.is_match(project_path))
+    });
+    if is_instance_model {
+        asset.mark_instance_model()?;
+    }
+
+    let lockfile_entry = if is_instance_model {
+        None
+    } else {
+        state
+            .params
+            .existing_lockfile
+            .get(&state.input_name, &asset.hash)
+    };
 
     // Each local file, and each model, is named after its own path, so
     // duplicates are written too.
@@ -178,7 +192,14 @@ async fn process_entry(
         );
     }
 
-    if !is_local && !asset.is_fbx_model() {
+    if is_dry_run && is_instance_model {
+        info!(
+            "Dry run: model {} is written as an instance, and not uploaded",
+            asset.path
+        );
+    }
+
+    if !is_local && !asset.is_fbx_model() && !is_instance_model {
         let mut seen_hashes = state.seen_hashes.lock().await;
 
         match seen_hashes.entry(asset.hash) {
@@ -211,7 +232,7 @@ async fn process_entry(
         state.params.target,
         SyncTarget::Debug | SyncTarget::Local { .. }
     );
-    let is_new = always_target || lockfile_entry.is_none();
+    let is_new = always_target || (lockfile_entry.is_none() && !is_instance_model);
 
     if is_new {
         let font_db = state.params.font_db.clone();

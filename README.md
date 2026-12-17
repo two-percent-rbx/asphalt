@@ -155,6 +155,8 @@ output_path = "src/shared"
 	- 	Whether to alpha bleed images. Defaults to `true`. Keep in mind that changing this setting won't invalidate your lockfile or reupload your images.
 -	`fbx_animations`: glob (optional)
 	-	A glob pattern, matched like `path`, for the FBX files in this input that are animations. Asphalt converts each into a KeyframeSequence and uploads it as an animation. See [FBX animations](#fbx-animations). Other FBX files are built into models. See [FBX models](#fbx-models).
+-	`instance_models`: glob (optional)
+	-	A glob pattern, matched like `path`, for the Roblox models (`.rbxm` and `.rbxmx`) in this input that are already Roblox-hosted and used as instances. Both `sync local` and `sync cloud` write each to the folder module and never upload it. See [Instance models](#instance-models).
 
 #### WebAsset
 
@@ -182,6 +184,7 @@ Make sure that you select an appropriate IP and that your API key is under the C
 - Animations (.rbxm, .rbxmx)
 	- Asphalt detects animations by looking to see if the saved class is a KeyframeSequence or a CurveAnimation. If it isn't, Asphalt will assume it is a Model.
 - Roblox Models (.rbxm, .rbxmx)
+	- Uploaded as Model assets by `cloud`, unless they match an input's `instance_models`. See [Instance models](#instance-models).
 - 3D Models (.fbx, .gltf, .glb)
 	- Roblox does not offer control over the import settings through the web API. As such, this is not a route most should take. You should instead use the [3D Importer](https://create.roblox.com/docs/art/modeling/3d-importer) to upload these assets, then either sync them with Rojo or save them as Roblox model files.
 - FBX animations (.fbx), in an input's `fbx_animations`
@@ -212,13 +215,30 @@ An FBX file outside an input's `fbx_animations` is built into a Model by [rbx-fb
 - `cloud` uploads the FBX as a Model, as before, and downloads what Roblox made of it from the asset delivery API, retrying for two minutes while moderation runs or a request fails, and waiting out rate limits. The API key is sent only to the delivery API, whose redirects aren't followed, and needs legacy-asset manage, on top of what uploads need. Each part takes the `MeshId` and `InitialSize` of Roblox's MeshPart of the same name; the `InitialSize` is in the FBX's units, as Roblox keeps them. The lockfile keeps those under the FBX's entry, `parts`, so a sync doesn't download them again. Roblox's import may turn a mesh where rbx-fbx doesn't: a part turned in one model and not the other is warned about by name. An FBX whose model can't be written after its upload still has its id kept in the lockfile. FBX models with the same bytes in one input are uploaded and downloaded once, and each is written at its own path.
 - `cloud --dry-run` lists each FBX model and whether it would be uploaded or downloaded, without downloading.
 
-An FBX rbx-fbx can't build, such as a clip left out of `fbx_animations`, is warned about and keeps its uploaded id. `cloud` writes the folder module only for an input with FBX models, and the single file `<output_basename>.luau` otherwise. After a sync in which an asset failed, `cloud` also keeps an input's folder module when it has a `.asphalt-local` manifest, with its stale files, as `local` does, rather than delete it. Like `local`, `cloud` refuses a folder module with a link anywhere from `output_path` down.
+An FBX rbx-fbx can't build, such as a clip left out of `fbx_animations`, is warned about and keeps its uploaded id. `cloud` writes the folder module only for an input with FBX models or instance models, and the single file `<output_basename>.luau` otherwise. After a sync in which an asset failed, `cloud` also keeps an input's folder module when it has a `.asphalt-local` manifest, with its stale files, as `local` does, rather than delete it. Like `local`, `cloud` refuses a folder module with a link anywhere from `output_path` down.
+
+## Instance models
+
+A Roblox model whose meshes are already hosted on Roblox, saved from Studio as an `.rbxm` or `.rbxmx`, is wanted as an instance, not as an uploaded id. An input's `instance_models` is a glob, matched like `path`, and every Roblox model matching it is handled the same by `local` and `cloud`:
+
+- It's written as `<stem>.rbxm` to the input's folder module, as `local` writes any instance, with its one root instance renamed to `<stem>`. `assets/models/cinder.rbxm` is `models.cinder :: Model` in the generated code.
+- It's never uploaded, and has no entry in the lockfile; an entry its bytes had before is dropped from the lockfile by `cloud`, unless a byte-identical model outside the glob in the same input still uses it.
+- `cloud` writes the folder module for an input with any, as it does for one with [FBX models](#fbx-models).
+
+```toml
+[inputs.assets]
+path = "assets/**/*"
+output_path = "src/shared"
+instance_models = "assets/models/*.rbxm"
+```
+
+Without `instance_models`, a Roblox model is written by `local` and uploaded by `cloud`, as before. A model outside the glob still is. A file that matches the glob and isn't a Roblox model, such as an animation or an FBX, is an error, and fails the sync. In `cloud --dry-run`, an instance model is reported, but isn't counted as an asset that would be synced. The folder module's rules, such as links and `.asphalt-local`, are those of [Local sync](#local-sync).
 
 ## Local sync
 
 `asphalt sync local` lets a game use all its assets in Studio before they're uploaded. It needs no API key, uploads nothing and doesn't change `asphalt.lock.toml`.
 
-Every asset that can be an instance is processed as `cloud` would process it, then written as a binary `.rbxm` to the input's folder module, in folders that mirror the input's paths. These are animations (`.rbxm` and `.rbxmx` KeyframeSequences and CurveAnimations, and [FBX animations](#fbx-animations), converted) and Roblox models (`.rbxm` and `.rbxmx`). Each file is named `<stem>.rbxm`, and its one root instance is renamed to `<stem>`, so Rojo serves `assets/animations/run.fbx` as `animations/run`. A model must have exactly one root instance. A file is only written when its bytes change, so Rojo doesn't resend everything on each run.
+Every asset that can be an instance is processed as `cloud` would process it, then written as a binary `.rbxm` to the input's folder module, in folders that mirror the input's paths. These are animations (`.rbxm` and `.rbxmx` KeyframeSequences and CurveAnimations, and [FBX animations](#fbx-animations), converted) and Roblox models (`.rbxm` and `.rbxmx`, which `cloud` also writes when they match `instance_models`). Each file is named `<stem>.rbxm`, and its one root instance is renamed to `<stem>`, so Rojo serves `assets/animations/run.fbx` as `animations/run`. A model must have exactly one root instance. A file is only written when its bytes change, so Rojo doesn't resend everything on each run.
 
 The folder module is `<output_path>/<output_basename>/`: the generated code is its `init.luau` (and `index.d.ts` with `codegen.typescript`), and the instances are its children. For an input named `assets` with `output_path = "src/shared"`:
 
@@ -229,7 +249,7 @@ src/shared/assets/models/hero.rbxm
 src/shared/assets/.asphalt-local
 ```
 
-Rojo turns that into one ModuleScript `assets` with `animations/run` and `models/hero` under it, and `require("./assets")` from a sibling reads it as before. `cloud` writes a single file, `<output_basename>.luau`, unless the input has [FBX models](#fbx-models), so the two layouts can't both exist, as Rojo would see two instances named `assets`: `local` deletes a `<output_basename>.luau` and `<output_basename>.d.ts` that Asphalt generated, and `cloud` deletes the folder module as far as Asphalt wrote it, which is the files in `.asphalt-local`, the manifest, `init.luau` and `index.d.ts`, then the folders that leaves empty. Asphalt knows its generated files by their first line. A file it didn't write is never deleted or overwritten: it's left in place with a warning, and so is a folder module that still holds one.
+Rojo turns that into one ModuleScript `assets` with `animations/run` and `models/hero` under it, and `require("./assets")` from a sibling reads it as before. `cloud` writes a single file, `<output_basename>.luau`, unless the input has [FBX models](#fbx-models) or [instance models](#instance-models), so the two layouts can't both exist, as Rojo would see two instances named `assets`: `local` deletes a `<output_basename>.luau` and `<output_basename>.d.ts` that Asphalt generated, and `cloud` deletes the folder module as far as Asphalt wrote it, which is the files in `.asphalt-local`, the manifest, `init.luau` and `index.d.ts`, then the folders that leaves empty. Asphalt knows its generated files by their first line. A file it didn't write is never deleted or overwritten: it's left in place with a warning, and so is a folder module that still holds one.
 
 Asphalt lists the instance files it writes in the folder's `.asphalt-local`, a JSON file with no extension, so Rojo doesn't sync it into the game. Each file is listed before it's written, so the files of a sync that stops part way, on an error or Ctrl+C, are still Asphalt's. A listed file whose input file is gone is deleted, along with the folders that leaves empty. Files it didn't write are never deleted or overwritten: it refuses to replace one that's in the way (an `init.luau` that isn't generated code too), and refuses a folder that holds `.rbxm` files but no `.asphalt-local`, so choose another `output_basename` if one is taken. `output_basename` can't be `init`, as the folder `init` isn't the module of its `output_path`. Asphalt deletes a stale `<output_basename>.luau` it generated as soon as it has claimed the folder, so Rojo never sees both when a sync stops early. Nothing outside the folder is written or deleted: a `.asphalt-local` that lists anything but plain `/`-separated paths to `.rbxm` files inside the folder is refused whole, as a corrupt one is, and Asphalt won't write or delete through a symbolic link or junction in the folder, or write or delete a file whose real path is outside it.
 

@@ -2212,3 +2212,233 @@ fn cloud_uploads_and_downloads_a_duplicate_model_once() {
         .assert(contains("[\"models/spare.fbx\"] = models.spare :: Model,"));
     assert!(lockfile_entry(&project, &source)["parts"].is_table());
 }
+
+fn instance_models_config() -> toml::Table {
+    toml! {
+        [creator]
+        type = "user"
+        id = 12345
+
+        [inputs.assets]
+        path = "input/**/*"
+        output_path = "output"
+        fbx_animations = "input/animations/**/*.fbx"
+        instance_models = "input/models/**/*.rbxm"
+    }
+}
+
+fn lockfile_has(project: &Project, source: &ChildPath) -> bool {
+    let lockfile: toml::Table =
+        toml::from_str(&fs::read_to_string(project.dir.child("asphalt.lock.toml")).unwrap())
+            .unwrap();
+    lockfile["inputs"]["assets"]
+        .as_table()
+        .is_some_and(|assets| assets.contains_key(&hash(source)))
+}
+
+#[test]
+fn instance_models_write_the_same_instance_in_local_and_cloud() {
+    let project = Project::new();
+    project.write_config(instance_models_config());
+    add_models(&project);
+    let tool = project.dir.child("input/models/tool.rbxm");
+    let hero = project.dir.child("input/models/hero.rbxmx");
+
+    project.run().args(["sync", "local"]).assert().success();
+    let local = fs::read(project.dir.child("output/assets/models/tool.rbxm")).unwrap();
+    fs::remove_dir_all(project.dir.child("output").path()).unwrap();
+
+    cloud_sync(&project).success();
+    let cloud_file = project.dir.child("output/assets/models/tool.rbxm");
+    assert!(fs::read(cloud_file.path()).unwrap() == local);
+    assert_eq!(read_root(&cloud_file), ("Model".into(), "tool".into()));
+
+    project
+        .dir
+        .child("output/assets/init.luau")
+        .assert(contains("[\"models/tool.rbxm\"] = models.tool :: Model,"))
+        .assert(contains("[\"models/hero.rbxmx\"] = \"rbxassetid://"));
+    assert!(
+        !lockfile_has(&project, &tool),
+        "An instance model has an entry"
+    );
+    assert!(
+        lockfile_has(&project, &hero),
+        "A model outside the glob wasn't uploaded"
+    );
+    project
+        .dir
+        .child("output/assets/models/hero.rbxm")
+        .assert(predicate::path::missing());
+}
+
+#[test]
+fn cloud_writes_a_folder_module_for_an_input_of_only_instance_models() {
+    let project = Project::new();
+    project.write_config(instance_models_config());
+    add_models(&project);
+    fs::remove_file(project.dir.child("input/models/hero.rbxmx").path()).unwrap();
+
+    cloud_sync(&project).success();
+
+    project
+        .dir
+        .child("output/assets.luau")
+        .assert(predicate::path::missing());
+    project
+        .dir
+        .child("output/assets/init.luau")
+        .assert(contains("[\"models/tool.rbxm\"] = models.tool :: Model,"));
+    project
+        .dir
+        .child("output/assets/models/tool.rbxm")
+        .assert(predicate::path::exists());
+    let lockfile = fs::read_to_string(project.dir.child("asphalt.lock.toml")).unwrap();
+    assert!(!lockfile.contains(&hash(&project.dir.child("input/models/tool.rbxm"))));
+}
+
+#[test]
+fn cloud_ignores_the_lockfile_entry_of_an_instance_model() {
+    let project = Project::new();
+    project.write_config(instance_models_config());
+    add_models(&project);
+    let tool = project.dir.child("input/models/tool.rbxm");
+    project.write_lockfile({
+        let mut table = toml::Table::new();
+        table.insert("version".into(), 2.into());
+        table.insert("inputs".into(), {
+            let mut assets = toml::Table::new();
+            assets.insert(hash(&tool), toml! { asset_id = 4321 }.into());
+            let mut inputs = toml::Table::new();
+            inputs.insert("assets".into(), assets.into());
+            inputs.into()
+        });
+        table
+    });
+
+    cloud_sync(&project).success();
+
+    project
+        .dir
+        .child("output/assets/init.luau")
+        .assert(contains("[\"models/tool.rbxm\"] = models.tool :: Model,"))
+        .assert(contains("4321").not());
+    assert!(!lockfile_has(&project, &tool));
+}
+
+#[test]
+fn cloud_dry_run_does_not_count_an_instance_model_as_new() {
+    let project = Project::new();
+    project.write_config(instance_models_config());
+    add_models(&project);
+    fs::remove_file(project.dir.child("input/models/hero.rbxmx").path()).unwrap();
+
+    project
+        .run()
+        .args(["sync", "cloud", "--dry-run"])
+        .assert()
+        .success()
+        .stderr(contains("is written as an instance, and not uploaded"));
+    project
+        .dir
+        .child("output")
+        .assert(predicate::path::missing());
+}
+
+#[test]
+fn an_animation_matching_instance_models_is_refused() {
+    let project = Project::new();
+    let mut config = instance_models_config();
+    config["inputs"]["assets"]["instance_models"] = "input/**/*.fbx".into();
+    project.write_config(config);
+    project.add_file_at("input/animations/prime.fbx", "fbx/prime.fbx");
+
+    project
+        .run()
+        .args(["sync", "local"])
+        .assert()
+        .failure()
+        .stderr(contains("matches instance_models"));
+    cloud_sync(&project)
+        .failure()
+        .stderr(contains("matches instance_models"));
+    let lockfile = fs::read_to_string(project.dir.child("asphalt.lock.toml")).unwrap_or_default();
+    assert!(
+        !lockfile.contains("asset_id"),
+        "The refused animation was uploaded"
+    );
+}
+
+fn copy_model(project: &Project, from: &str, to: &str) {
+    let bytes = fs::read(project.dir.child(from).path()).unwrap();
+    project.dir.child(to).write_binary(&bytes).unwrap();
+}
+
+#[test]
+fn identical_models_outside_the_glob_are_uploaded_not_written() {
+    let project = Project::new();
+    project.write_config(instance_models_config());
+    add_models(&project);
+    copy_model(&project, "input/models/tool.rbxm", "input/other/a.rbxm");
+    copy_model(&project, "input/models/tool.rbxm", "input/other/b.rbxm");
+
+    cloud_sync(&project).success();
+
+    let init = fs::read_to_string(project.dir.child("output/assets/init.luau").path()).unwrap();
+    assert!(init.contains("[\"models/tool.rbxm\"] = models.tool :: Model,"));
+    for name in ["other/a.rbxm", "other/b.rbxm"] {
+        assert!(
+            init.contains(&format!("[\"{name}\"] = \"rbxassetid://")),
+            "{name} isn't its uploaded id"
+        );
+    }
+    project
+        .dir
+        .child("output/assets/other")
+        .assert(predicate::path::missing());
+    assert!(lockfile_has(
+        &project,
+        &project.dir.child("input/models/tool.rbxm")
+    ));
+}
+
+#[test]
+fn many_identical_models_outside_the_glob_are_uploaded_not_written() {
+    let project = Project::new();
+    project.write_config(instance_models_config());
+    add_models(&project);
+    for index in 0..300 {
+        copy_model(
+            &project,
+            "input/models/tool.rbxm",
+            &format!("input/b/{index}.rbxm"),
+        );
+        copy_model(
+            &project,
+            "input/models/tool.rbxm",
+            &format!("input/z/{index}.rbxm"),
+        );
+    }
+
+    cloud_sync(&project).success();
+
+    let init = fs::read_to_string(project.dir.child("output/assets/init.luau").path()).unwrap();
+    assert!(init.contains("[\"z/299.rbxm\"] = \"rbxassetid://"));
+    assert!(init.contains("[\"b/0.rbxm\"] = \"rbxassetid://"));
+}
+
+#[test]
+fn cloud_dry_run_fails_when_a_file_is_refused() {
+    let project = Project::new();
+    let mut config = instance_models_config();
+    config["inputs"]["assets"]["instance_models"] = "input/**/*.fbx".into();
+    project.write_config(config);
+    project.add_file_at("input/animations/prime.fbx", "fbx/prime.fbx");
+
+    project
+        .run()
+        .args(["sync", "cloud", "--dry-run"])
+        .assert()
+        .failure()
+        .stderr(contains("matches instance_models"));
+}

@@ -112,8 +112,15 @@
             "null"
           ]
         },
+        "instance_models": {
+          "description": "A glob pattern, like `path`, for the Roblox models (`.rbxm` and `.rbxmx`) in this input that are already Roblox-hosted and are used as instances. Each is written to the folder module by both `sync local` and `sync cloud`, with its root instance renamed to its file's name, and is never uploaded or kept in the lockfile. Models outside this pattern are written by `sync local` and uploaded by `sync cloud`. A file matching it that isn't a Roblox model, such as an animation, is an error",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "output_basename": {
-          "description": "The basename of the file to output the generated code. `asphalt sync local`, and `asphalt sync cloud` for an input with FBX models, write a folder module of this name instead, with the generated code as its `init.luau` and the animations and models as `.rbxm` files in it, mirroring their paths in the input. Asphalt lists the files it writes there in `.asphalt-local`, and deletes only those that no longer match an input file. It can't overlap any input's `path`, another input's folder, or hold an `output_path`",
+          "description": "The basename of the file to output the generated code. `asphalt sync local`, and `asphalt sync cloud` for an input with FBX models or instance models, write a folder module of this name instead, with the generated code as its `init.luau` and the animations and models as `.rbxm` files in it, mirroring their paths in the input. Asphalt lists the files it writes there in `.asphalt-local`, and deletes only those that no longer match an input file. It can't overlap any input's `path`, another input's folder, or hold an `output_path`",
           "type": [
             "string",
             "null"
