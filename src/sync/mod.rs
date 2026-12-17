@@ -42,7 +42,7 @@ impl TargetBackend {
                 let synced = cloud_backend
                     .sync(input_name, asset, lockfile_entry)
                     .await?;
-                Ok((Some(synced.asset_ref), Some(synced.lockfile_entry)))
+                Ok((Some(synced.asset_ref), synced.lockfile_entry))
             }
             Self::Debug(debug_backend) => {
                 Ok((debug_backend.sync(asset, lockfile_entry).await?, None))

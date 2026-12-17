@@ -4,7 +4,7 @@ use crate::{
     lockfile::LockfileEntry,
     util::{alpha_bleed::alpha_bleed, svg::svg_to_png},
 };
-use anyhow::Context;
+use anyhow::{Context, bail};
 use bytes::Bytes;
 use image::DynamicImage;
 use rbx_fbx::fbx_to_keyframe_sequence;
@@ -62,6 +62,8 @@ pub struct Asset {
     /// The hash before processing. For an FBX animation, the converted KeyframeSequence's
     pub hash: Hash,
     is_svg: bool,
+    /// Whether it's written as an instance by both `sync local` and `sync cloud`, and never uploaded
+    pub is_instance_model: bool,
 }
 
 impl Asset {
@@ -92,6 +94,7 @@ impl Asset {
             ext,
             hash,
             is_svg,
+            is_instance_model: false,
         })
     }
 
@@ -110,7 +113,21 @@ impl Asset {
             ext: "rbxm".to_string(),
             hash,
             is_svg: false,
+            is_instance_model: false,
         })
+    }
+
+    /// Marks the asset as an instance model, which is written to the folder
+    /// module and never uploaded. Only a Roblox model can be one.
+    pub fn mark_instance_model(&mut self) -> anyhow::Result<()> {
+        if !matches!(self.ty, AssetType::Model(ModelType::Roblox)) {
+            bail!(
+                "{} matches instance_models, but it isn't a Roblox model: only a .rbxm or .rbxmx that isn't an animation can be one",
+                self.path
+            );
+        }
+        self.is_instance_model = true;
+        Ok(())
     }
 
     pub fn process(&mut self, font_db: Arc<fontdb::Database>, bleed: bool) -> anyhow::Result<()> {

@@ -83,24 +83,7 @@ impl Local {
             return Ok(lockfile_entry.map(Into::into));
         }
 
-        let name = asset
-            .path
-            .file_stem()
-            .context("File has no name")?
-            .to_string();
-        let data = asset.data.clone();
-        let is_xml = asset.ext == "rbxmx";
-        let (data, type_name) =
-            tokio::task::spawn_blocking(move || instance_file(&data, is_xml, &name)).await??;
-
-        let path = instance_path(&asset.path)?;
-        self.folders.write(input_name, &path, &data).await?;
-
-        Ok(Some(AssetRef::Local(LocalInstance {
-            path,
-            type_name,
-            content_files: Vec::new(),
-        })))
+        Ok(Some(self.folders.write_instance(input_name, asset).await?))
     }
 
     /// Builds the model of an FBX, with its meshes in Studio's content folder,
@@ -257,6 +240,33 @@ impl InstanceFolders {
             data,
         )
         .await
+    }
+
+    /// Writes an animation or Roblox model asset, its root instance named
+    /// after its file.
+    pub async fn write_instance(
+        &self,
+        input_name: &str,
+        asset: &Asset,
+    ) -> anyhow::Result<AssetRef> {
+        let name = asset
+            .path
+            .file_stem()
+            .context("File has no name")?
+            .to_string();
+        let data = asset.data.clone();
+        let is_xml = asset.ext == "rbxmx";
+        let (data, type_name) =
+            tokio::task::spawn_blocking(move || instance_file(&data, is_xml, &name)).await??;
+
+        let path = instance_path(&asset.path)?;
+        self.write(input_name, &path, &data).await?;
+
+        Ok(AssetRef::Local(LocalInstance {
+            path,
+            type_name,
+            content_files: Vec::new(),
+        }))
     }
 
     /// Writes a model built from the FBX at `asset_path` in the input, which

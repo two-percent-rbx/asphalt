@@ -86,7 +86,7 @@ pub struct Input {
     /// The directory path to output the generated code
     pub output_path: PathBuf,
 
-    /// The basename of the file to output the generated code. `asphalt sync local`, and `asphalt sync cloud` for an input with FBX models, write a folder module of this name instead, with the generated code as its `init.luau` and the animations and models as `.rbxm` files in it, mirroring their paths in the input. Asphalt lists the files it writes there in `.asphalt-local`, and deletes only those that no longer match an input file. It can't overlap any input's `path`, another input's folder, or hold an `output_path`
+    /// The basename of the file to output the generated code. `asphalt sync local`, and `asphalt sync cloud` for an input with FBX models or instance models, write a folder module of this name instead, with the generated code as its `init.luau` and the animations and models as `.rbxm` files in it, mirroring their paths in the input. Asphalt lists the files it writes there in `.asphalt-local`, and deletes only those that no longer match an input file. It can't overlap any input's `path`, another input's folder, or hold an `output_path`
     pub output_basename: Option<String>,
 
     /// Enable alpha bleeding images. Keep in mind that changing this setting won't invalidate your lockfile or reupload your images
@@ -96,6 +96,10 @@ pub struct Input {
     /// A glob pattern, like `path`, for the FBX files in this input that are animations. They're converted into KeyframeSequences and uploaded as animations. Other FBX files are built into Model instances, written to the folder module by both `sync local` and `sync cloud`. One that can't be built, such as an animation left out of this pattern, is warned about and stays its uploaded id
     #[schemars(with = "Option<String>")]
     pub fbx_animations: Option<Glob>,
+
+    /// A glob pattern, like `path`, for the Roblox models (`.rbxm` and `.rbxmx`) in this input that are already Roblox-hosted and are used as instances. Each is written to the folder module by both `sync local` and `sync cloud`, with its root instance renamed to its file's name, and is never uploaded or kept in the lockfile. Models outside this pattern are written by `sync local` and uploaded by `sync cloud`. A file matching it that isn't a Roblox model, such as an animation, is an error
+    #[schemars(with = "Option<String>")]
+    pub instance_models: Option<Glob>,
 
     /// A map of paths relative to the input path to existing assets on Roblox
     #[serde(default)]
