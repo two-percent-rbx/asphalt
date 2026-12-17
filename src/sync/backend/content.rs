@@ -83,11 +83,13 @@ impl ContentFolder {
     /// Writes the asset under a name made from its hash, so a changed asset is
     /// a new file and an unchanged one isn't written again.
     pub async fn write(&self, asset: &Asset) -> anyhow::Result<ContentFile> {
-        let file = RelativePathBuf::from(format!(
-            "{}.{}",
-            Hash::new_from_bytes(&asset.data),
-            asset.ext
-        ));
+        self.write_file(&asset.data, &asset.ext).await
+    }
+
+    /// Writes `data` as a file with the extension `ext`, named after its hash
+    /// as [`ContentFolder::write`] names an asset's.
+    pub async fn write_file(&self, data: &[u8], ext: &str) -> anyhow::Result<ContentFile> {
+        let file = RelativePathBuf::from(format!("{}.{ext}", Hash::new_from_bytes(data)));
 
         let mut claimed = self.claimed.lock().await;
         if claimed.is_none() {
@@ -107,7 +109,7 @@ impl ContentFolder {
             &claimed.canonical_path,
             &mut claimed.listed,
             &file,
-            &asset.data,
+            data,
         )
         .await?;
 

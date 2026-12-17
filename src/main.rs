@@ -18,6 +18,7 @@ mod glob;
 mod hash;
 mod lockfile;
 mod migrate_lockfile;
+mod model;
 mod sync;
 mod upload;
 mod util;

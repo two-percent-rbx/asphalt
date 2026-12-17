@@ -3,6 +3,7 @@ use crate::{
     config,
 };
 use anyhow::{Context, bail};
+use bytes::Bytes;
 use log::{debug, warn};
 use reqwest::{RequestBuilder, Response, StatusCode, multipart};
 use serde::{Deserialize, Serialize};
@@ -18,7 +19,15 @@ const RATELIMIT_RESET_HEADER: &str = "x-ratelimit-reset";
 
 const UPLOAD_URL: &str = "https://apis.roblox.com/assets/v1/assets";
 const OPERATION_URL: &str = "https://apis.roblox.com/assets/v1/operations";
+const DELIVERY_URL: &str = "https://apis.roblox.com/asset-delivery-api/v1/assetId";
 const ASSET_DESCRIPTION: &str = "Uploaded by Asphalt";
+/// How long to wait between tries to download a new asset, which can't be
+/// downloaded until moderation has passed it
+const DOWNLOAD_INTERVAL: Duration = Duration::from_secs(1);
+const DOWNLOAD_TRIES: u32 = 120;
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
+/// How many rate limited responses a download waits out, which use no try
+const MAX_RATE_LIMITS: u32 = 20;
 const MAX_DISPLAY_NAME_LENGTH: usize = 50;
 
 pub struct WebApiClient {
@@ -99,6 +108,114 @@ impl WebApiClient {
         Ok(id)
     }
 
+    /// Downloads an asset's file, such as the model Roblox made of an uploaded
+    /// FBX. The key needs legacy-asset manage, on top of what uploads need.
+    /// It tries again while moderation runs, or the request fails, for
+    /// [`DOWNLOAD_TRIES`] tries; a rate limit waits without using one.
+    pub async fn download(&self, asset_id: u64) -> anyhow::Result<Bytes> {
+        // The key is only sent to the delivery API: a redirect from it isn't
+        // followed, so the key can't go to another host.
+        let keyed = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+
+        let mut tries = 0;
+        let mut rate_limits = 0;
+        while tries < DOWNLOAD_TRIES {
+            self.wait_for_rate_limit().await;
+            let res = match keyed
+                .get(format!("{DELIVERY_URL}/{asset_id}"))
+                .header("x-api-key", &self.api_key)
+                .timeout(DOWNLOAD_TIMEOUT)
+                .send()
+                .await
+            {
+                Ok(res) => res,
+                Err(err) => {
+                    debug!("Asset {asset_id}'s delivery failed: {err}");
+                    tries += 1;
+                    tokio::time::sleep(DOWNLOAD_INTERVAL).await;
+                    continue;
+                }
+            };
+            let status = res.status();
+
+            if status == StatusCode::TOO_MANY_REQUESTS && rate_limits < MAX_RATE_LIMITS {
+                rate_limits += 1;
+                self.rate_limited(&res, rate_limits).await;
+                continue;
+            }
+            if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+                let body = res.text().await.unwrap_or_default();
+                bail!("The API key can't download assets; give it legacy-asset manage ({body})");
+            }
+
+            if status == StatusCode::OK {
+                let delivery: Delivery = serde_json::from_str(&res.text().await?)
+                    .context("Failed to read the asset's delivery")?;
+                if let Some(location) = delivery.location {
+                    match self
+                        .inner
+                        .get(location)
+                        .timeout(DOWNLOAD_TIMEOUT)
+                        .send()
+                        .await
+                    {
+                        Ok(file) if file.status().is_success() => match file.bytes().await {
+                            Ok(bytes) => return Ok(bytes),
+                            Err(err) => debug!("Asset {asset_id}'s file failed: {err}"),
+                        },
+                        Ok(file) => {
+                            debug!("Asset {asset_id}'s file isn't there yet: {}", file.status())
+                        }
+                        Err(err) => debug!("Asset {asset_id}'s file failed: {err}"),
+                    }
+                }
+            } else {
+                debug!("Asset {asset_id} can't be downloaded yet: {status}");
+            }
+
+            tries += 1;
+            tokio::time::sleep(DOWNLOAD_INTERVAL).await;
+        }
+
+        bail!(
+            "Asset {asset_id} couldn't be downloaded yet, probably as it's still in moderation; sync again later"
+        )
+    }
+
+    /// Sets when every request may next be made, from a rate limited response,
+    /// and waits until then.
+    async fn rate_limited(&self, res: &Response, attempt: u32) {
+        let wait = res
+            .headers()
+            .get(RATELIMIT_RESET_HEADER)
+            .and_then(|h| h.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok())
+            .map(Duration::from_secs)
+            .unwrap_or_else(|| Duration::from_secs(1 << attempt.min(6)));
+
+        *self.rate_limit_reset.lock().await = Some(Instant::now() + wait);
+        warn!(
+            "Rate limited, retrying in {:.2} seconds",
+            wait.as_secs_f64()
+        );
+        tokio::time::sleep(wait).await;
+    }
+
+    async fn wait_for_rate_limit(&self) {
+        let reset = self.rate_limit_reset.lock().await;
+        if let Some(reset_at) = *reset {
+            let now = Instant::now();
+            if reset_at > now {
+                let wait = reset_at - now;
+                drop(reset);
+                debug!("Waiting {:.2}ms for rate limit reset", wait.as_secs_f64());
+                tokio::time::sleep(wait).await;
+            }
+        }
+    }
+
     async fn poll_operation(&self, id: String, api_key: &str) -> anyhow::Result<u64> {
         let mut delay = Duration::from_secs(1);
         const MAX_POLLS: u32 = 10;
@@ -147,46 +264,15 @@ impl WebApiClient {
         let mut attempt = 0;
 
         loop {
-            {
-                let reset = self.rate_limit_reset.lock().await;
-                if let Some(reset_at) = *reset {
-                    let now = Instant::now();
-                    if reset_at > now {
-                        let wait = reset_at - now;
-                        drop(reset);
-                        debug!("Waiting {:.2}ms for rate limit reset", wait.as_secs_f64());
-                        tokio::time::sleep(wait).await;
-                    }
-                }
-            }
+            self.wait_for_rate_limit().await;
 
             let res = make_req(&self.inner).send().await?;
             let status = res.status();
 
             match status {
                 StatusCode::TOO_MANY_REQUESTS if attempt < MAX => {
-                    let wait = res
-                        .headers()
-                        .get(RATELIMIT_RESET_HEADER)
-                        .and_then(|h| h.to_str().ok())
-                        .and_then(|s| s.parse::<u64>().ok())
-                        .map(Duration::from_secs)
-                        .unwrap_or_else(|| Duration::from_secs(1 << attempt));
-
-                    let reset_at = Instant::now() + wait;
-                    {
-                        let mut reset = self.rate_limit_reset.lock().await;
-                        *reset = Some(reset_at);
-                    }
-
-                    warn!(
-                        "Rate limited, retrying in {:.2} seconds",
-                        wait.as_secs_f64()
-                    );
-
-                    tokio::time::sleep(wait).await;
+                    self.rate_limited(&res, attempt.into()).await;
                     attempt += 1;
-
                     continue;
                 }
                 StatusCode::OK => return Ok(res),
@@ -254,6 +340,11 @@ struct Operation {
     done: bool,
     operation_id: String,
     response: Option<OperationResponse>,
+}
+
+#[derive(Deserialize)]
+struct Delivery {
+    location: Option<String>,
 }
 
 #[derive(Deserialize)]

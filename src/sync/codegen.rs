@@ -420,6 +420,7 @@ mod tests {
             AssetRef::Local(crate::asset::LocalInstance {
                 path: RelativePathBuf::from("watch/prime.rbxm"),
                 type_name: "KeyframeSequence",
+                content_files: Vec::new(),
             }),
         );
         source.insert(
@@ -427,6 +428,7 @@ mod tests {
             AssetRef::Local(crate::asset::LocalInstance {
                 path: RelativePathBuf::from("forms/hero.rbxm"),
                 type_name: "Model",
+                content_files: Vec::new(),
             }),
         );
         source.insert(
@@ -513,6 +515,7 @@ mod tests {
                 AssetRef::Local(crate::asset::LocalInstance {
                     path: RelativePathBuf::from(*path).with_extension("rbxm"),
                     type_name: "Model",
+                    content_files: Vec::new(),
                 }),
             );
         }
@@ -593,6 +596,7 @@ mod tests {
             AssetRef::Local(crate::asset::LocalInstance {
                 path: RelativePathBuf::from("my-anims/end.rbxm"),
                 type_name: "KeyframeSequence",
+                content_files: Vec::new(),
             }),
         );
         let node = create_node(&source, &config::Codegen::default());

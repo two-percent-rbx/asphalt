@@ -6,7 +6,7 @@ use crate::{
 use std::path::PathBuf;
 
 mod cloud;
-pub use cloud::Cloud;
+pub use cloud::{Cloud, Uploaded};
 
 pub mod content;
 pub use content::ContentFolder;

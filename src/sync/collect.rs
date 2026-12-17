@@ -66,6 +66,7 @@ pub async fn collect_events(
                 rel_path,
                 hash,
                 asset_ref,
+                lockfile_entry,
             } => {
                 seen_paths.insert(path.clone());
 
@@ -101,12 +102,13 @@ pub async fn collect_events(
                                 }
                             }
 
-                            if let AssetRef::Cloud(id) = asset_ref {
-                                new_lockfile.insert(
-                                    &input_name,
-                                    &hash,
-                                    LockfileEntry { asset_id: id },
-                                );
+                            let lockfile_entry = match (lockfile_entry, asset_ref) {
+                                (Some(entry), _) => Some(entry),
+                                (None, AssetRef::Cloud(id)) => Some(LockfileEntry::new(id)),
+                                (None, _) => None,
+                            };
+                            if let Some(entry) = lockfile_entry {
+                                new_lockfile.insert(&input_name, &hash, entry);
                             }
                         }
                         progress.synced += 1;
@@ -122,7 +124,13 @@ pub async fn collect_events(
 
                 progress.in_flight.remove(&path);
             }
-            super::Event::Failed(path) => {
+            super::Event::Failed { path, uploaded } => {
+                if let Some((input_name, hash, entry)) = uploaded {
+                    new_lockfile.insert(&input_name, &hash, entry);
+                    if target.write_on_sync() {
+                        new_lockfile.write_to(base_dir).await?;
+                    }
+                }
                 progress.failed += 1;
                 progress.in_flight.remove(&path);
             }

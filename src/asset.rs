@@ -132,6 +132,12 @@ impl Asset {
         Ok(())
     }
 
+    /// Whether the asset is an FBX that isn't an animation, which `sync local`
+    /// and `sync cloud` build a model from.
+    pub fn is_fbx_model(&self) -> bool {
+        matches!(self.ty, AssetType::Model(ModelType::Fbx))
+    }
+
     /// Whether the asset can be written as an instance file, rather than only referenced by id.
     pub fn is_instance(&self) -> bool {
         matches!(
@@ -263,6 +269,9 @@ pub struct LocalInstance {
     pub path: RelativePathBuf,
     /// The Luau and TypeScript type of the file's root instance
     pub type_name: &'static str,
+    /// The files in Studio's content folder that the instance reads, such as
+    /// a model's meshes
+    pub content_files: Vec<RelativePathBuf>,
 }
 
 /// A file `sync local` wrote to Studio's content folder.

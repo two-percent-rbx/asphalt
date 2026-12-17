@@ -167,6 +167,7 @@ dependencies = [
  "predicates",
  "rbx-fbx",
  "rbx_binary",
+ "rbx_dom_weak",
  "rbx_xml",
  "relative-path",
  "reqwest",
@@ -2325,7 +2326,7 @@ dependencies = [
 [[package]]
 name = "rbx-fbx"
 version = "0.1.0"
-source = "git+https://github.com/two-percent-rbx/rbx-fbx?rev=9b9457f458742c18fc84170b97da25503b3ae1c7#9b9457f458742c18fc84170b97da25503b3ae1c7"
+source = "git+https://github.com/two-percent-rbx/rbx-fbx?rev=dff9e8485fd243ae5b513a7f287f80405783f1ad#dff9e8485fd243ae5b513a7f287f80405783f1ad"
 dependencies = [
  "anyhow",
  "flate2",
