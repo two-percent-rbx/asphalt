@@ -11,7 +11,7 @@ use rbx_fbx::fbx_to_keyframe_sequence;
 use relative_path::RelativePathBuf;
 use resvg::usvg::fontdb::{self};
 use serde::Serialize;
-use std::{ffi::OsStr, fmt, io::Cursor, sync::Arc};
+use std::{collections::BTreeMap, ffi::OsStr, fmt, io::Cursor, sync::Arc};
 
 type AssetCtor = fn(&[u8]) -> anyhow::Result<AssetType>;
 
@@ -64,6 +64,9 @@ pub struct Asset {
     is_svg: bool,
     /// Whether it's written as an instance by both `sync local` and `sync cloud`, and never uploaded
     pub is_instance_model: bool,
+    /// For an FBX model, the files it names beside it, by name, which rbx-fbx
+    /// reads its images from
+    pub beside: BTreeMap<String, Vec<u8>>,
 }
 
 impl Asset {
@@ -95,6 +98,7 @@ impl Asset {
             hash,
             is_svg,
             is_instance_model: false,
+            beside: BTreeMap::new(),
         })
     }
 
@@ -114,6 +118,7 @@ impl Asset {
             hash,
             is_svg: false,
             is_instance_model: false,
+            beside: BTreeMap::new(),
         })
     }
 
@@ -150,7 +155,7 @@ impl Asset {
     }
 
     /// Whether the asset is an FBX that isn't an animation, which `sync local`
-    /// and `sync cloud` build a model from.
+    /// and `sync cloud` read an instance tree from.
     pub fn is_fbx_model(&self) -> bool {
         matches!(self.ty, AssetType::Model(ModelType::Fbx))
     }

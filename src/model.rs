@@ -1,14 +1,19 @@
-//! Rigged models that rbx-fbx builds from FBX files, and the meshes Roblox
+//! Instance trees that rbx-fbx reads from FBX models, and the meshes Roblox
 //! made of the same FBX when it was uploaded.
 
 use anyhow::{Context, bail};
+use fs_err::tokio as fs;
+use log::warn;
 use rbx_dom_weak::{
     WeakDom,
-    types::{CFrame, Matrix3, Ref, Variant},
+    types::{CFrame, Matrix3, Variant, Vector3},
 };
-use rbx_fbx::Model;
+use rbx_fbx::{Tree, TreeFile};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::{Component, Path},
+};
 
 /// What Roblox made of one part of an uploaded FBX model.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -23,90 +28,295 @@ pub struct RobloxPart {
 /// Roblox's parts of an uploaded FBX model, by name.
 pub type RobloxParts = BTreeMap<String, RobloxPart>;
 
-/// Builds the model of an FBX, named `name`.
-pub fn build(fbx: &[u8], name: &str) -> anyhow::Result<Model> {
-    Ok(rbx_fbx::fbx_to_model(fbx, name)?)
+/// Reads the instance tree of an FBX, its one root named `name`. `beside`
+/// holds the files [`files_beside`] read. An FBX rbx-fbx didn't export, such
+/// as a rigged model from Blender, is built as rbx-fbx builds a model of it.
+pub fn build(fbx: &[u8], beside: &BTreeMap<String, Vec<u8>>, name: &str) -> anyhow::Result<Tree> {
+    let mut tree = rbx_fbx::fbx_to_tree(fbx, beside, name)?;
+    let [root] = tree.roots()[..] else {
+        bail!(
+            "A model needs one root instance, but this one has {}",
+            tree.roots().len()
+        );
+    };
+    let instance = tree
+        .dom_mut()
+        .get_by_ref_mut(root)
+        .context("Failed to get the root instance")?;
+    if matches!(
+        instance.class.as_str(),
+        "KeyframeSequence" | "CurveAnimation"
+    ) {
+        bail!("it's an animation, a {}", instance.class);
+    }
+    instance.name = name.to_string();
+    Ok(tree)
 }
 
-/// Whether `parts` has a part for each of the model's.
-pub fn has_every_part(model: &Model, parts: &RobloxParts) -> bool {
-    model
-        .parts()
+/// Reads the files an FBX names beside it, by name, from its folder or the
+/// `<name>.fbm` folder Blender copies images into. A file that isn't there is
+/// warned of and left out, and so is one that isn't a plain path under the
+/// folder. An FBX that can't be read names none.
+pub async fn files_beside(fbx_path: &Path, fbx: &[u8]) -> BTreeMap<String, Vec<u8>> {
+    let mut files = BTreeMap::new();
+    let Ok(names) = rbx_fbx::fbx_files_needed(fbx) else {
+        return files;
+    };
+    let folder = fbx_path.parent().unwrap_or(Path::new(""));
+    let stem = fbx_path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    for name in names {
+        let relative = Path::new(&name);
+        if !relative
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
+        {
+            warn!(
+                "{} names the file {name:?} beside it, which isn't a path under its folder, so it isn't read",
+                fbx_path.display()
+            );
+            continue;
+        }
+        let beside = folder.join(relative);
+        let copied = folder.join(format!("{stem}.fbm")).join(relative);
+        let path = if !beside.is_file() && copied.is_file() {
+            copied
+        } else {
+            beside
+        };
+        match fs::read(&path).await {
+            Ok(bytes) => {
+                files.insert(name, bytes);
+            }
+            Err(_) => warn!(
+                "{} names {}, which isn't there",
+                fbx_path.display(),
+                path.display()
+            ),
+        }
+    }
+    files
+}
+
+/// The URI a file had, where rbx-fbx read it unchanged from that asset.
+fn unchanged_uri(file: &TreeFile) -> Option<&str> {
+    file.previous.as_deref().filter(|_| file.is_unchanged)
+}
+
+/// The indices in [`Tree::files`] of the files that are new: those rbx-fbx
+/// didn't read unchanged from an asset.
+pub fn new_files(tree: &Tree) -> Vec<usize> {
+    (0..tree.files().len())
+        .filter(|&index| unchanged_uri(&tree.files()[index]).is_none())
+        .collect()
+}
+
+/// Gives each unchanged file's property the URI it had, and returns the new
+/// files, as [`new_files`] does.
+pub fn keep_unchanged(tree: &mut Tree) -> Vec<usize> {
+    let kept: Vec<_> = tree
+        .files()
         .iter()
-        .all(|part| parts.contains_key(&part.name))
+        .filter_map(|file| {
+            unchanged_uri(file).map(|uri| (file.instance, file.property.clone(), uri.to_string()))
+        })
+        .collect();
+    for (instance, property, uri) in kept {
+        tree.set_content(instance, &property, &uri);
+    }
+    new_files(tree)
 }
 
-/// Gives each of the model's parts the mesh Roblox made of it.
-pub fn apply_roblox_parts(model: &mut Model, parts: &RobloxParts) -> anyhow::Result<()> {
-    for index in 0..model.parts().len() {
-        let name = &model.parts()[index].name;
+/// The extension of a file of the tree, which rbx-fbx names by its kind:
+/// `mesh` for a mesh, or the image's.
+pub fn extension(file: &TreeFile) -> &str {
+    file.name.rsplit_once('.').map_or("", |(_, ext)| ext)
+}
+
+/// A new mesh file of a MeshPart, which Roblox makes a mesh of when the FBX
+/// is uploaded, in a MeshPart named as the part is.
+#[derive(Debug, Clone)]
+pub struct NewMesh {
+    /// Its index in [`Tree::files`]
+    pub file: usize,
+    /// The part's name, which keys it in [`RobloxParts`]
+    pub name: String,
+}
+
+/// The new files, each a mesh of a MeshPart of a name no other has, which is
+/// what Roblox's model of the uploaded FBX can give the ids of. An error
+/// names each file that isn't.
+pub fn new_meshes(tree: &Tree, new: &[usize]) -> anyhow::Result<Vec<NewMesh>> {
+    let mut meshes = Vec::new();
+    let mut problems = Vec::new();
+    let mut names = HashMap::<&str, usize>::new();
+    for &index in new {
+        let file = &tree.files()[index];
+        let path = tree.path(file.instance);
+        let instance = tree
+            .dom()
+            .get_by_ref(file.instance)
+            .context("Failed to get a file's instance")?;
+        if extension(file) != "mesh" {
+            problems.push(format!(
+                "{path} has a new image for {}, and only sync local writes a model's images",
+                file.property
+            ));
+            continue;
+        }
+        if instance.class != "MeshPart" {
+            problems.push(format!(
+                "{path} is a {} with a new mesh, and only a MeshPart's is taken from Roblox's import",
+                instance.class
+            ));
+            continue;
+        }
+        *names.entry(instance.name.as_str()).or_default() += 1;
+        meshes.push(NewMesh {
+            file: index,
+            name: instance.name.clone(),
+        });
+    }
+    let mut shared: Vec<_> = names
+        .into_iter()
+        .filter(|(_, count)| *count > 1)
+        .map(|(name, _)| name)
+        .collect();
+    shared.sort_unstable();
+    for name in shared {
+        problems.push(format!(
+            "more than one MeshPart with a new mesh is named {name}, and Roblox's import names its parts after them, so they can't be told apart: rename them"
+        ));
+    }
+    if !problems.is_empty() {
+        bail!("{}", problems.join("; "));
+    }
+    Ok(meshes)
+}
+
+/// Whether `parts` has a part for each new mesh.
+pub fn has_every_part(meshes: &[NewMesh], parts: &RobloxParts) -> bool {
+    meshes.iter().all(|mesh| parts.contains_key(&mesh.name))
+}
+
+/// Gives each new mesh's part the mesh Roblox made of it.
+pub fn apply_roblox_parts(
+    tree: &mut Tree,
+    meshes: &[NewMesh],
+    parts: &RobloxParts,
+) -> anyhow::Result<()> {
+    for mesh in meshes {
         let part = parts
-            .get(name)
-            .with_context(|| format!("Roblox's model has no part {name}"))?
-            .clone();
-        model.set_mesh_id(index, &part.mesh_id);
-        model.set_initial_size(index, part.initial_size);
+            .get(&mesh.name)
+            .with_context(|| format!("Roblox's model has no part {}", mesh.name))?;
+        let file = &tree.files()[mesh.file];
+        let (instance, property) = (file.instance, file.property.clone());
+        tree.set_content(instance, &property, &part.mesh_id);
+        let [x, y, z] = part.initial_size;
+        tree.dom_mut()
+            .get_by_ref_mut(instance)
+            .context("Failed to get a part")?
+            .properties
+            .insert(
+                "InitialSize".into(),
+                Variant::Vector3(Vector3::new(x, y, z)),
+            );
     }
     Ok(())
 }
 
-/// The parts of Roblox's model that match the model's, and the names of those
-/// turned where the model's aren't, or the reverse.
+/// The parts of Roblox's model that match the new meshes, and the names of
+/// those turned where the tree's aren't, or the reverse.
 #[derive(Debug)]
 pub struct Matched {
     pub parts: RobloxParts,
     pub turned: Vec<String>,
 }
 
-/// Finds Roblox's MeshPart for each of the model's parts, by name, in what
-/// Roblox made of the uploaded FBX.
-pub fn match_roblox_parts(model: &Model, roblox: &WeakDom) -> anyhow::Result<Matched> {
-    let mut by_name = HashMap::<&str, Vec<Ref>>::new();
-    for instance in roblox.descendants() {
-        if instance.class == "MeshPart" {
-            by_name
-                .entry(instance.name.as_str())
-                .or_default()
-                .push(instance.referent());
+/// The name of the FBX node rbx-fbx writes for an instance named `name`.
+fn node_name(name: &str) -> String {
+    name.replace('\0', "_")
+}
+
+/// `name` without the `.001` Blender adds to a name another object has.
+fn without_blender_number(name: &str) -> &str {
+    match name.rsplit_once('.') {
+        Some((stem, digits))
+            if digits.len() >= 3 && digits.bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            stem
         }
+        _ => name,
     }
+}
+
+/// Finds Roblox's MeshPart for each new mesh in what Roblox made of the
+/// uploaded FBX. Roblox names each after the mesh's node, which rbx-fbx names
+/// after the part, and Blender may number where another object has its name.
+pub fn match_roblox_parts(
+    tree: &Tree,
+    meshes: &[NewMesh],
+    roblox: &WeakDom,
+) -> anyhow::Result<Matched> {
+    let roblox_parts: Vec<_> = roblox
+        .descendants()
+        .filter(|instance| instance.class == "MeshPart")
+        .collect();
 
     let mut parts = RobloxParts::new();
     let mut turned = Vec::new();
-    let mut missing = Vec::new();
+    let mut problems = Vec::new();
 
-    for part in model.parts() {
-        let Some(referents) = by_name.get(part.name.as_str()) else {
-            missing.push(part.name.as_str());
-            continue;
+    for mesh in meshes {
+        let node = node_name(&mesh.name);
+        let exact: Vec<_> = roblox_parts
+            .iter()
+            .filter(|part| part.name == node)
+            .collect();
+        let candidates = if exact.is_empty() {
+            roblox_parts
+                .iter()
+                .filter(|part| without_blender_number(&part.name) == node)
+                .collect()
+        } else {
+            exact
         };
-        let [referent] = referents[..] else {
-            bail!(
-                "Roblox's model has {} MeshParts named {}",
-                referents.len(),
-                part.name
-            );
+        let roblox_part = match candidates[..] {
+            [part] => part,
+            [] => {
+                problems.push(format!("it has no MeshPart named {node}"));
+                continue;
+            }
+            _ => {
+                let mut names: Vec<_> = candidates.iter().map(|part| part.name.as_str()).collect();
+                names.sort_unstable();
+                problems.push(format!(
+                    "it has {} MeshParts for {node}: {}",
+                    candidates.len(),
+                    names.join(", ")
+                ));
+                continue;
+            }
         };
-        let roblox_part = roblox
-            .get_by_ref(referent)
-            .context("Failed to get Roblox's part")?;
 
         let mesh_id = mesh_id(&roblox_part.properties)
-            .with_context(|| format!("Roblox's part {} has no MeshId", part.name))?;
+            .with_context(|| format!("Roblox's part {} has no MeshId", roblox_part.name))?;
         let Some(Variant::Vector3(size)) = roblox_part.properties.get(&"InitialSize".into()) else {
-            bail!("Roblox's part {} has no InitialSize", part.name);
+            bail!("Roblox's part {} has no InitialSize", roblox_part.name);
         };
 
-        let own = model
+        let own = tree
             .dom()
-            .get_by_ref(part.referent)
-            .context("Failed to get the model's part")?;
+            .get_by_ref(tree.files()[mesh.file].instance)
+            .context("Failed to get the tree's part")?;
         if is_turned(&own.properties) != is_turned(&roblox_part.properties) {
-            turned.push(part.name.clone());
+            turned.push(mesh.name.clone());
         }
 
         parts.insert(
-            part.name.clone(),
+            mesh.name.clone(),
             RobloxPart {
                 mesh_id,
                 initial_size: [size.x, size.y, size.z],
@@ -114,10 +324,10 @@ pub fn match_roblox_parts(model: &Model, roblox: &WeakDom) -> anyhow::Result<Mat
         );
     }
 
-    if !missing.is_empty() {
+    if !problems.is_empty() {
         bail!(
-            "Roblox's model has no MeshPart named {}",
-            missing.join(", ")
+            "Roblox's model of the FBX can't give each new mesh its id: {}",
+            problems.join("; ")
         );
     }
 
@@ -181,37 +391,137 @@ mod tests {
     use super::*;
     use rbx_dom_weak::{
         InstanceBuilder,
-        types::{Content, Vector3},
+        types::{Content, Ref},
     };
 
-    fn watch() -> Model {
+    /// A version 2.00 mesh of one triangle, its top corner at `top`.
+    fn triangle(top: f32) -> Vec<u8> {
+        let mut bytes = b"version 2.00\n".to_vec();
+        bytes.extend_from_slice(&12u16.to_le_bytes());
+        bytes.extend_from_slice(&[40, 12]);
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        for position in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, top, 0.5]] {
+            for value in position.iter().chain(&[0.0, 0.0, 1.0, 0.5, 0.5]) {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+            bytes.extend_from_slice(&[127, 0, 0, 127, 255, 255, 255, 255]);
+        }
+        for index in [0u32, 1, 2] {
+            bytes.extend_from_slice(&index.to_le_bytes());
+        }
+        bytes
+    }
+
+    /// A model named `name` of a Folder and a MeshPart for each of `parts`, a
+    /// name and the id of its mesh, as an rbx-fbx export of it would be read:
+    /// the DOM and its root.
+    fn gear(name: &str, parts: &[(&str, u64)]) -> (WeakDom, Ref) {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.insert(
+            dom.root_ref(),
+            InstanceBuilder::new("Model").with_name(name),
+        );
+        let folder = dom.insert(root, InstanceBuilder::new("Folder").with_name("Parts"));
+        dom.insert(
+            folder,
+            InstanceBuilder::new("StringValue")
+                .with_name("Label")
+                .with_property("Value", "gear"),
+        );
+        for (part, id) in parts {
+            dom.insert(
+                root,
+                InstanceBuilder::new("MeshPart")
+                    .with_name(*part)
+                    .with_property("Size", Vector3::new(1.0, 1.0, 0.5))
+                    .with_property("InitialSize", Vector3::new(1.0, 1.0, 0.5))
+                    .with_property(
+                        "MeshContent",
+                        Content::from_uri(format!("rbxassetid://{id}")),
+                    ),
+            );
+        }
+        (dom, root)
+    }
+
+    /// The FBX rbx-fbx exports of the tree, each id's mesh a triangle of its
+    /// own.
+    fn export(dom: &WeakDom, root: Ref, parts: &[(&str, u64)]) -> Vec<u8> {
+        let mut assets = rbx_fbx::Assets::new();
+        for (_, id) in parts {
+            assets.0.insert(
+                rbx_fbx::AssetKey::Uri(format!("rbxassetid://{id}")),
+                triangle(*id as f32),
+            );
+        }
+        rbx_fbx::tree_to_fbx(dom, &[root], &assets).unwrap()
+    }
+
+    /// The FBX with each mesh's hash changed, as a mesh edited in Blender has
+    /// another, so rbx-fbx reads each as new.
+    fn with_new_meshes(fbx: &[u8]) -> Vec<u8> {
+        let key = b"roblox_mesh_hash";
+        let mut fbx = fbx.to_vec();
+        let mut at = 0;
+        while let Some(found) = fbx[at..]
+            .windows(key.len())
+            .position(|window| window == key)
+        {
+            let start = at + found + key.len();
+            let hash = fbx[start..]
+                .windows(64)
+                .position(|window| window.iter().all(u8::is_ascii_hexdigit))
+                .expect("the hash follows its name");
+            let byte = &mut fbx[start + hash];
+            *byte = if *byte == b'0' { b'1' } else { b'0' };
+            at = start + hash + 64;
+        }
+        fbx
+    }
+
+    fn watch() -> Tree {
         build(
             include_bytes!("../tests/assets/fbx/rigged_watch.fbx"),
+            &BTreeMap::new(),
             "watch",
         )
         .unwrap()
     }
 
-    fn part_cframe(model: &Model, name: &str) -> CFrame {
-        let part = model.parts().iter().find(|part| part.name == name).unwrap();
-        let instance = model.dom().get_by_ref(part.referent).unwrap();
-        match instance.properties.get(&"CFrame".into()) {
-            Some(Variant::CFrame(cframe)) => *cframe,
-            _ => panic!("{name} has no CFrame"),
-        }
+    fn meshes(tree: &Tree) -> Vec<NewMesh> {
+        new_meshes(tree, &new_files(tree)).unwrap()
+    }
+
+    fn property<'a>(tree: &'a Tree, name: &str, property: &str) -> &'a Variant {
+        let instance = tree
+            .dom()
+            .descendants()
+            .find(|instance| instance.name == name)
+            .unwrap();
+        instance.properties.get(&property.into()).unwrap()
+    }
+
+    fn centimetres(size: Vector3) -> Vector3 {
+        Vector3::new(size.x * 100.0, size.y * 100.0, size.z * 100.0)
     }
 
     /// A model as Roblox's import makes one: its parts named after the FBX's
     /// meshes, each with an uploaded mesh and its size in centimetres.
-    fn roblox_model(model: &Model, turned: Option<&str>) -> WeakDom {
+    fn roblox_model(tree: &Tree, turned: Option<&str>) -> WeakDom {
         let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
         let root = dom.insert(
             dom.root_ref(),
             InstanceBuilder::new("Model").with_name("watch"),
         );
-        for (index, part) in model.parts().iter().enumerate() {
-            let mut cframe = part_cframe(model, &part.name);
-            if turned == Some(part.name.as_str()) {
+        for (index, mesh) in meshes(tree).iter().enumerate() {
+            let Variant::CFrame(mut cframe) = property(tree, &mesh.name, "CFrame").clone() else {
+                panic!("{} has no CFrame", mesh.name);
+            };
+            let Variant::Vector3(size) = property(tree, &mesh.name, "InitialSize").clone() else {
+                panic!("{} has no InitialSize", mesh.name);
+            };
+            if turned == Some(mesh.name.as_str()) {
                 cframe.orientation = if is_turned_cframe(&cframe) {
                     Matrix3::identity()
                 } else {
@@ -225,19 +535,12 @@ mod tests {
             dom.insert(
                 root,
                 InstanceBuilder::new("MeshPart")
-                    .with_name(part.name.as_str())
+                    .with_name(mesh.name.as_str())
                     .with_property(
                         "MeshContent",
                         Content::from_uri(format!("rbxassetid://{}", 1000 + index)),
                     )
-                    .with_property(
-                        "InitialSize",
-                        Vector3::new(
-                            part.size[0] * 100.0,
-                            part.size[1] * 100.0,
-                            part.size[2] * 100.0,
-                        ),
-                    )
+                    .with_property("InitialSize", centimetres(size))
                     .with_property("CFrame", cframe),
             );
         }
@@ -246,42 +549,59 @@ mod tests {
 
     #[test]
     fn matches_roblox_parts_by_name() {
-        let mut model = watch();
-        assert!(!model.parts().is_empty());
-        let matched = match_roblox_parts(&model, &roblox_model(&model, None)).unwrap();
+        let mut tree = watch();
+        let meshes = meshes(&tree);
+        assert!(!meshes.is_empty());
+        assert_eq!(meshes.len(), tree.files().len());
+        let matched = match_roblox_parts(&tree, &meshes, &roblox_model(&tree, None)).unwrap();
         assert!(matched.turned.is_empty(), "{:?}", matched.turned);
-        assert!(has_every_part(&model, &matched.parts));
+        assert!(has_every_part(&meshes, &matched.parts));
 
-        apply_roblox_parts(&mut model, &matched.parts).unwrap();
-        for (index, part) in model.parts().iter().enumerate() {
-            let instance = model.dom().get_by_ref(part.referent).unwrap();
-            let Some(Variant::Content(content)) = instance.properties.get(&"MeshContent".into())
-            else {
-                panic!("{} has no MeshContent", part.name);
+        let sizes: Vec<_> = meshes
+            .iter()
+            .map(|mesh| property(&tree, &mesh.name, "InitialSize").clone())
+            .collect();
+        apply_roblox_parts(&mut tree, &meshes, &matched.parts).unwrap();
+        for (index, mesh) in meshes.iter().enumerate() {
+            let Variant::Content(content) = property(&tree, &mesh.name, "MeshContent") else {
+                panic!("{} has no MeshContent", mesh.name);
             };
             assert_eq!(
                 content.as_uri(),
                 Some(format!("rbxassetid://{}", 1000 + index).as_str())
             );
-            let Some(Variant::Vector3(size)) = instance.properties.get(&"InitialSize".into())
-            else {
-                panic!("{} has no InitialSize", part.name);
+            let Variant::Vector3(size) = sizes[index] else {
+                panic!("{} had no InitialSize", mesh.name);
             };
             assert_eq!(
-                [size.x, size.y, size.z],
-                [
-                    part.size[0] * 100.0,
-                    part.size[1] * 100.0,
-                    part.size[2] * 100.0
-                ]
+                property(&tree, &mesh.name, "InitialSize"),
+                &Variant::Vector3(centimetres(size))
             );
         }
     }
 
     #[test]
+    fn a_model_of_today_builds_as_rbx_fbx_builds_its_model() {
+        let fbx = include_bytes!("../tests/assets/fbx/rigged_watch.fbx");
+        let mut tree = watch();
+        let mut model = rbx_fbx::fbx_to_model(fbx, "watch").unwrap();
+        let meshes = meshes(&tree);
+        let parts = match_roblox_parts(&tree, &meshes, &roblox_model(&tree, None))
+            .unwrap()
+            .parts;
+        apply_roblox_parts(&mut tree, &meshes, &parts).unwrap();
+        for index in 0..model.parts().len() {
+            let part = &parts[&model.parts()[index].name];
+            model.set_mesh_id(index, &part.mesh_id);
+            model.set_initial_size(index, part.initial_size);
+        }
+        assert_eq!(tree.to_rbxm().unwrap(), model.to_rbxm().unwrap());
+    }
+
+    #[test]
     fn reads_a_mesh_id_property() {
-        let model = watch();
-        let mut roblox = roblox_model(&model, None);
+        let tree = watch();
+        let mut roblox = roblox_model(&tree, None);
         let referents: Vec<Ref> = roblox
             .descendants()
             .filter(|instance| instance.class == "MeshPart")
@@ -294,7 +614,7 @@ mod tests {
                 .properties
                 .insert("MeshId".into(), Variant::ContentId("rbxassetid://7".into()));
         }
-        let matched = match_roblox_parts(&model, &roblox).unwrap();
+        let matched = match_roblox_parts(&tree, &meshes(&tree), &roblox).unwrap();
         assert!(
             matched
                 .parts
@@ -305,35 +625,117 @@ mod tests {
 
     #[test]
     fn warns_of_a_part_turned_by_the_import() {
-        let model = watch();
-        let name = model.parts()[0].name.clone();
-        let matched = match_roblox_parts(&model, &roblox_model(&model, Some(&name))).unwrap();
+        let tree = watch();
+        let name = meshes(&tree)[0].name.clone();
+        let matched =
+            match_roblox_parts(&tree, &meshes(&tree), &roblox_model(&tree, Some(&name))).unwrap();
         assert_eq!(matched.turned, vec![name]);
     }
 
     #[test]
+    fn matches_a_part_blender_numbered() {
+        let tree = watch();
+        let name = meshes(&tree)[0].name.clone();
+        let mut roblox = roblox_model(&tree, None);
+        let referent = roblox
+            .descendants()
+            .find(|instance| instance.name == name)
+            .unwrap()
+            .referent();
+        roblox.get_by_ref_mut(referent).unwrap().name = format!("{name}.001");
+        let matched = match_roblox_parts(&tree, &meshes(&tree), &roblox).unwrap();
+        assert!(matched.parts.contains_key(&name));
+    }
+
+    #[test]
     fn refuses_a_roblox_model_without_a_part() {
-        let model = watch();
-        let mut roblox = roblox_model(&model, None);
-        let name = model.parts()[0].name.clone();
+        let tree = watch();
+        let mut roblox = roblox_model(&tree, None);
+        let name = meshes(&tree)[0].name.clone();
         let referent = roblox
             .descendants()
             .find(|instance| instance.name == name)
             .unwrap()
             .referent();
         roblox.destroy(referent);
-        let err = match_roblox_parts(&model, &roblox).unwrap_err();
+        let err = match_roblox_parts(&tree, &meshes(&tree), &roblox).unwrap_err();
         assert!(err.to_string().contains(&name), "{err}");
     }
 
     #[test]
     fn has_every_part_needs_each_name() {
-        let model = watch();
-        let mut parts = match_roblox_parts(&model, &roblox_model(&model, None))
+        let tree = watch();
+        let meshes = meshes(&tree);
+        let mut parts = match_roblox_parts(&tree, &meshes, &roblox_model(&tree, None))
             .unwrap()
             .parts;
-        parts.remove(&model.parts()[0].name);
-        assert!(!has_every_part(&model, &parts));
-        assert!(apply_roblox_parts(&mut watch(), &parts).is_err());
+        parts.remove(&meshes[0].name);
+        assert!(!has_every_part(&meshes, &parts));
+        assert!(apply_roblox_parts(&mut watch(), &meshes, &parts).is_err());
+    }
+
+    #[test]
+    fn an_exported_tree_keeps_the_ids_of_its_unchanged_meshes() {
+        let parts = [("Blade", 5), ("Hilt", 6)];
+        let (dom, root) = gear("gear", &parts);
+        let fbx = export(&dom, root, &parts);
+        let mut tree = build(&fbx, &BTreeMap::new(), "gear").unwrap();
+        assert_eq!(tree.files().len(), 2);
+        assert!(keep_unchanged(&mut tree).is_empty());
+        let comparison = rbx_fbx::compare_models(&dom, root, tree.dom(), tree.roots()[0]);
+        assert!(
+            comparison.differences.is_empty(),
+            "{:?}",
+            comparison.differences
+        );
+        for (name, id) in parts {
+            assert_eq!(
+                property(&tree, name, "MeshContent"),
+                &Variant::Content(Content::from_uri(format!("rbxassetid://{id}")))
+            );
+        }
+    }
+
+    #[test]
+    fn an_edited_mesh_is_new() {
+        let parts = [("Blade", 5)];
+        let (dom, root) = gear("gear", &parts);
+        let fbx = with_new_meshes(&export(&dom, root, &parts));
+        let mut tree = build(&fbx, &BTreeMap::new(), "gear").unwrap();
+        let new = keep_unchanged(&mut tree);
+        assert_eq!(new.len(), 1);
+        let meshes = new_meshes(&tree, &new).unwrap();
+        assert_eq!(meshes[0].name, "Blade");
+        assert_eq!(tree.files()[0].previous.as_deref(), Some("rbxassetid://5"));
+    }
+
+    #[test]
+    fn refuses_new_meshes_roblox_would_name_alike() {
+        let parts = [("Blade", 5), ("Blade", 6)];
+        let (dom, root) = gear("gear", &parts);
+        let fbx = with_new_meshes(&export(&dom, root, &parts));
+        let tree = build(&fbx, &BTreeMap::new(), "gear").unwrap();
+        let err = new_meshes(&tree, &new_files(&tree)).unwrap_err();
+        assert!(err.to_string().contains("named Blade"), "{err}");
+    }
+
+    #[test]
+    fn refuses_an_animation() {
+        let err = build(
+            include_bytes!("../tests/assets/fbx/prime.fbx"),
+            &BTreeMap::new(),
+            "prime",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("animation"), "{err}");
+    }
+
+    #[test]
+    fn names_the_root_after_the_file() {
+        let parts = [("Blade", 5)];
+        let (dom, root) = gear("Gear", &parts);
+        let tree = build(&export(&dom, root, &parts), &BTreeMap::new(), "sword").unwrap();
+        let root = tree.dom().get_by_ref(tree.roots()[0]).unwrap();
+        assert_eq!(root.name, "sword");
     }
 }

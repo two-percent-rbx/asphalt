@@ -5,7 +5,11 @@ use crate::{
     glob::Glob,
     hash::Hash,
     lockfile::Lockfile,
-    sync::{TargetBackend, backend::Uploaded},
+    model,
+    sync::{
+        TargetBackend,
+        backend::{Uploaded, local::build_model},
+    },
 };
 use anyhow::Context;
 use fs_err::tokio as fs;
@@ -159,6 +163,9 @@ async fn process_entry(
     if is_instance_model {
         asset.mark_instance_model()?;
     }
+    if asset.is_fbx_model() {
+        asset.beside = model::files_beside(path, &asset.data).await;
+    }
 
     let lockfile_entry = if is_instance_model {
         None
@@ -174,22 +181,27 @@ async fn process_entry(
     let is_local = matches!(state.params.target, SyncTarget::Local { .. });
     let is_dry_run = matches!(state.params.target, SyncTarget::Cloud { dry_run: true });
 
+    // A tree whose files are all unchanged isn't uploaded, so it isn't new.
+    let mut is_unchanged_tree = false;
     if is_dry_run && asset.is_fbx_model() {
-        info!(
-            "Dry run: model {} {}",
-            asset.path,
-            match lockfile_entry {
-                None => "would be uploaded, and what Roblox makes of it downloaded".to_string(),
-                Some(entry) if entry.parts.is_empty() => format!(
-                    "is uploaded as {}, and what Roblox made of it would be downloaded",
-                    entry.asset_id
-                ),
-                Some(entry) => format!(
-                    "is uploaded as {}, with what Roblox made of its parts in the lockfile",
-                    entry.asset_id
-                ),
-            }
-        );
+        let state = match lockfile_entry {
+            Some(entry) if entry.parts.is_empty() => format!(
+                "is uploaded as {}, and what Roblox made of it would be downloaded",
+                entry.asset_id
+            ),
+            Some(entry) => format!(
+                "is uploaded as {}, with what Roblox made of its parts in the lockfile",
+                entry.asset_id
+            ),
+            None => match build_model(&asset).await {
+                Ok(tree) if model::new_files(&tree).is_empty() => {
+                    is_unchanged_tree = true;
+                    "wouldn't be uploaded, as each of its files is unchanged".to_string()
+                }
+                _ => "would be uploaded, and what Roblox makes of it downloaded".to_string(),
+            },
+        };
+        info!("Dry run: model {} {state}", asset.path);
     }
 
     if is_dry_run && is_instance_model {
@@ -232,7 +244,8 @@ async fn process_entry(
         state.params.target,
         SyncTarget::Debug | SyncTarget::Local { .. }
     );
-    let is_new = always_target || (lockfile_entry.is_none() && !is_instance_model);
+    let is_new =
+        always_target || (lockfile_entry.is_none() && !is_instance_model && !is_unchanged_tree);
 
     if is_new {
         let font_db = state.params.font_db.clone();

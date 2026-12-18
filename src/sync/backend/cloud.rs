@@ -13,12 +13,14 @@ use crate::{
 use anyhow::{Context, bail};
 use bytes::Bytes;
 use log::{debug, info, warn};
+use rbx_dom_weak::types::Variant;
 use std::{collections::HashMap, env, fmt, hash::Hash as StdHash, sync::Arc};
 use tokio::sync::{Mutex, OnceCell};
 
-/// Uploads each asset. An FBX model is then built with rbx-fbx, its parts
-/// given the meshes Roblox made of the upload, and written to the input's
-/// folder module as `sync local` writes it.
+/// Uploads each asset. An FBX model is read with rbx-fbx: one whose files
+/// are all unchanged keeps their ids and isn't uploaded, and one with new
+/// meshes is uploaded, its new meshes given those Roblox made of the upload.
+/// Either is written to the input's folder module as `sync local` writes it.
 pub struct Cloud {
     client: WebApiClient,
     /// The folder modules, or why they can't be used, which only matters
@@ -88,55 +90,91 @@ impl Cloud {
         lockfile_entry: Option<&LockfileEntry>,
     ) -> anyhow::Result<Synced> {
         if asset.is_instance_model {
-            let folders = match &self.folders {
-                Ok(folders) => folders,
-                Err(err) => bail!("{err}"),
-            };
             return Ok(Synced {
-                asset_ref: folders.write_instance(input_name, asset).await?,
+                asset_ref: self.folders()?.write_instance(input_name, asset).await?,
                 lockfile_entry: None,
             });
         }
 
-        let lockfile_entry = match lockfile_entry {
-            Some(entry) => entry.clone(),
-            None => {
-                let upload = cell(&self.uploads, (input_name.to_string(), asset.hash)).await;
-                let uploaded = upload
-                    .get_or_try_init(|| async {
-                        debug!("Uploading {}", asset.path);
-                        self.client.upload(asset).await
-                    })
-                    .await;
-                match uploaded {
-                    Ok(id) => LockfileEntry::new(*id),
-                    Err(err) => bail!("Failed to upload asset: {err:?}"),
+        if asset.is_fbx_model() {
+            match build_model(asset).await {
+                Ok(tree) => {
+                    return self
+                        .sync_model(input_name, asset, tree, lockfile_entry)
+                        .await;
                 }
+                Err(err) => warn!(
+                    "{} isn't built as a model, so it's its uploaded id: {err:#}. If it's an animation, add it to fbx_animations",
+                    asset.path
+                ),
             }
-        };
+        }
 
-        if !asset.is_fbx_model() {
+        let lockfile_entry = self.upload(input_name, asset, lockfile_entry).await?;
+        Ok(Synced {
+            asset_ref: AssetRef::Cloud(lockfile_entry.asset_id),
+            lockfile_entry: Some(lockfile_entry),
+        })
+    }
+
+    fn folders(&self) -> anyhow::Result<&InstanceFolders> {
+        match &self.folders {
+            Ok(folders) => Ok(folders),
+            Err(err) => bail!("{err}"),
+        }
+    }
+
+    /// The lockfile's entry for the asset, or else a new upload's.
+    async fn upload(
+        &self,
+        input_name: &str,
+        asset: &Asset,
+        lockfile_entry: Option<&LockfileEntry>,
+    ) -> anyhow::Result<LockfileEntry> {
+        if let Some(entry) = lockfile_entry {
+            return Ok(entry.clone());
+        }
+        let upload = cell(&self.uploads, (input_name.to_string(), asset.hash)).await;
+        let uploaded = upload
+            .get_or_try_init(|| async {
+                debug!("Uploading {}", asset.path);
+                self.client.upload(asset).await
+            })
+            .await;
+        match uploaded {
+            Ok(id) => Ok(LockfileEntry::new(*id)),
+            Err(err) => bail!("Failed to upload asset: {err:?}"),
+        }
+    }
+
+    /// Writes the tree of an FBX model, uploading the FBX first if it has new
+    /// meshes, which take the ids of those Roblox made of the upload.
+    async fn sync_model(
+        &self,
+        input_name: &str,
+        asset: &Asset,
+        mut tree: rbx_fbx::Tree,
+        lockfile_entry: Option<&LockfileEntry>,
+    ) -> anyhow::Result<Synced> {
+        let new = model::keep_unchanged(&mut tree);
+        if new.is_empty() {
+            debug!(
+                "{}: each of its files is unchanged, so it isn't uploaded",
+                asset.path
+            );
             return Ok(Synced {
-                asset_ref: AssetRef::Cloud(lockfile_entry.asset_id),
-                lockfile_entry: Some(lockfile_entry),
+                asset_ref: self
+                    .folders()?
+                    .write_model(input_name, &asset.path, &tree, Vec::new())
+                    .await?,
+                lockfile_entry: None,
             });
         }
 
-        let model = match build_model(asset).await {
-            Ok(model) => model,
-            Err(err) => {
-                warn!(
-                    "{} isn't built as a model, so it's its uploaded id: {err:#}. If it's an animation, add it to fbx_animations",
-                    asset.path
-                );
-                return Ok(Synced {
-                    asset_ref: AssetRef::Cloud(lockfile_entry.asset_id),
-                    lockfile_entry: Some(lockfile_entry),
-                });
-            }
-        };
-
-        self.sync_model(input_name, asset, model, lockfile_entry.clone())
+        let meshes = model::new_meshes(&tree, &new)
+            .with_context(|| format!("{} can't be synced to the cloud", asset.path))?;
+        let lockfile_entry = self.upload(input_name, asset, lockfile_entry).await?;
+        self.apply_roblox_model(input_name, asset, tree, &meshes, lockfile_entry.clone())
             .await
             .map_err(|err| {
                 err.context(Uploaded {
@@ -146,19 +184,19 @@ impl Cloud {
             })
     }
 
-    async fn sync_model(
+    /// Gives the new meshes those Roblox made of the uploaded FBX, from the
+    /// lockfile or else Roblox's model of it, and writes the tree.
+    async fn apply_roblox_model(
         &self,
         input_name: &str,
         asset: &Asset,
-        mut model: rbx_fbx::Model,
+        mut tree: rbx_fbx::Tree,
+        meshes: &[model::NewMesh],
         mut lockfile_entry: LockfileEntry,
     ) -> anyhow::Result<Synced> {
-        let folders = match &self.folders {
-            Ok(folders) => folders,
-            Err(err) => bail!("{err}"),
-        };
+        let folders = self.folders()?;
 
-        if !model::has_every_part(&model, &lockfile_entry.parts) {
+        if !model::has_every_part(meshes, &lockfile_entry.parts) {
             let asset_id = lockfile_entry.asset_id;
             let download = cell(&self.downloads, asset_id).await;
             let parts = download
@@ -170,7 +208,7 @@ impl Cloud {
                         self.client.download(asset_id).await?
                     };
                     let roblox = model::read_roblox_model(&data)?;
-                    let matched = model::match_roblox_parts(&model, &roblox)?;
+                    let matched = model::match_roblox_parts(&tree, meshes, &roblox)?;
                     for name in &matched.turned {
                         warn!(
                             "{}: Roblox's import turned part {name} where rbx-fbx didn't, or the reverse, so its mesh may show turned",
@@ -183,9 +221,9 @@ impl Cloud {
             lockfile_entry.parts = parts.clone();
         }
 
-        model::apply_roblox_parts(&mut model, &lockfile_entry.parts)?;
+        model::apply_roblox_parts(&mut tree, meshes, &lockfile_entry.parts)?;
         let asset_ref = folders
-            .write_model(input_name, &asset.path, &model, Vec::new())
+            .write_model(input_name, &asset.path, &tree, Vec::new())
             .await?;
         Ok(Synced {
             asset_ref,
@@ -194,17 +232,33 @@ impl Cloud {
     }
 }
 
-/// Stands in for Roblox's model of an uploaded FBX in tests: rbx-fbx's, each
-/// part with a made-up mesh id and its size in centimetres, as Roblox keeps
-/// the file's units.
+/// Stands in for Roblox's model of an uploaded FBX in tests: the tree
+/// rbx-fbx reads, each new mesh's part with a made-up mesh id and its size in
+/// centimetres, as Roblox keeps the file's units.
 async fn stand_in_roblox_model(asset: &Asset) -> anyhow::Result<Bytes> {
-    let mut model = build_model(asset).await?;
-    for index in 0..model.parts().len() {
-        let part = &model.parts()[index];
-        let id = Hash::new_from_bytes(&part.mesh).as_u64();
-        let size = part.size.map(|value| value * 100.0);
-        model.set_mesh_id(index, &format!("rbxassetid://{id}"));
-        model.set_initial_size(index, size);
+    let mut tree = build_model(asset).await?;
+    let new = model::keep_unchanged(&mut tree);
+    let mut parts = model::RobloxParts::new();
+    let mut meshes = Vec::new();
+    for mesh in model::new_meshes(&tree, &new)? {
+        let file = &tree.files()[mesh.file];
+        let part = tree
+            .dom()
+            .get_by_ref(file.instance)
+            .context("Failed to get a part")?;
+        let Some(Variant::Vector3(size)) = part.properties.get(&"InitialSize".into()) else {
+            bail!("{} has no InitialSize", mesh.name);
+        };
+        let id = Hash::new_from_bytes(&file.bytes).as_u64();
+        parts.insert(
+            mesh.name.clone(),
+            model::RobloxPart {
+                mesh_id: format!("rbxassetid://{id}"),
+                initial_size: [size.x * 100.0, size.y * 100.0, size.z * 100.0],
+            },
+        );
+        meshes.push(mesh);
     }
-    Ok(model.to_rbxm()?.into())
+    model::apply_roblox_parts(&mut tree, &meshes, &parts)?;
+    Ok(tree.to_rbxm()?.into())
 }

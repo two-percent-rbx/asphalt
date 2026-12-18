@@ -45,7 +45,7 @@ struct RawManifest {
 /// Writes each input's animations and models as `.rbxm` files to the input's
 /// folder module, and every other asset to Studio's content folder when it's
 /// found. Without it, those keep the ids in the lockfile. An FBX model is
-/// built with rbx-fbx, its meshes written to the content folder.
+/// read with rbx-fbx, its new files written to the content folder.
 pub struct Local {
     folders: InstanceFolders,
     content: Option<Arc<ContentFolder>>,
@@ -87,16 +87,17 @@ impl Local {
         Ok(Some(self.folders.write_instance(input_name, asset).await?))
     }
 
-    /// Builds the model of an FBX, with its meshes in Studio's content folder,
-    /// or else the meshes the lockfile says Roblox made of it.
+    /// Builds the instance tree of an FBX. Each file rbx-fbx read unchanged
+    /// keeps the URI it had, and each new one is written to Studio's content
+    /// folder, or else given the mesh the lockfile says Roblox made of it.
     async fn sync_fbx_model(
         &self,
         input_name: &str,
         asset: &Asset,
         lockfile_entry: Option<&LockfileEntry>,
     ) -> anyhow::Result<Option<AssetRef>> {
-        let mut model = match build_model(asset).await {
-            Ok(model) => model,
+        let mut tree = match build_model(asset).await {
+            Ok(tree) => tree,
             Err(err) => {
                 warn!(
                     "{} isn't built as a model, so it's {}: {err:#}. If it's an animation, add it to fbx_animations",
@@ -111,22 +112,26 @@ impl Local {
             }
         };
 
+        let new = model::keep_unchanged(&mut tree);
         let mut content_files = Vec::new();
         if let Some(content) = &self.content {
-            for index in 0..model.parts().len() {
-                let file = content
-                    .write_file(&model.parts()[index].mesh, "mesh")
+            for index in new {
+                let file = &tree.files()[index];
+                let written = content
+                    .write_file(&file.bytes, model::extension(file))
                     .await?;
-                model.set_mesh_id(index, &format!("rbxasset://{}", file.uri));
-                content_files.push(file.file);
+                let (instance, property) = (file.instance, file.property.clone());
+                tree.set_content(instance, &property, &format!("rbxasset://{}", written.uri));
+                content_files.push(written.file);
             }
         } else if let Some(entry) = lockfile_entry
-            && model::has_every_part(&model, &entry.parts)
+            && let Ok(meshes) = model::new_meshes(&tree, &new)
+            && model::has_every_part(&meshes, &entry.parts)
         {
-            model::apply_roblox_parts(&mut model, &entry.parts)?;
-        } else {
+            model::apply_roblox_parts(&mut tree, &meshes, &entry.parts)?;
+        } else if !new.is_empty() {
             warn!(
-                "{} is left out of the generated code: Studio's content folder wasn't found for its meshes, and the lockfile doesn't have Roblox's",
+                "{} is left out of the generated code: Studio's content folder wasn't found for its new files, and the lockfile doesn't have what Roblox made of them",
                 asset.path
             );
             return Ok(None);
@@ -134,21 +139,22 @@ impl Local {
 
         Ok(Some(
             self.folders
-                .write_model(input_name, &asset.path, &model, content_files)
+                .write_model(input_name, &asset.path, &tree, content_files)
                 .await?,
         ))
     }
 }
 
-/// Builds the model of an FBX asset, named after its file.
-pub async fn build_model(asset: &Asset) -> anyhow::Result<rbx_fbx::Model> {
+/// Builds the instance tree of an FBX asset, its root named after its file.
+pub async fn build_model(asset: &Asset) -> anyhow::Result<rbx_fbx::Tree> {
     let name = asset
         .path
         .file_stem()
         .context("File has no name")?
         .to_string();
     let data = asset.data.clone();
-    tokio::task::spawn_blocking(move || model::build(&data, &name)).await?
+    let beside = asset.beside.clone();
+    tokio::task::spawn_blocking(move || model::build(&data, &beside, &name)).await?
 }
 
 /// The path of the instance file written for an asset in its input.
@@ -270,21 +276,26 @@ impl InstanceFolders {
         }))
     }
 
-    /// Writes a model built from the FBX at `asset_path` in the input, which
+    /// Writes the tree read from the FBX at `asset_path` in the input, which
     /// reads `content_files`.
     pub async fn write_model(
         &self,
         input_name: &str,
         asset_path: &RelativePath,
-        model: &rbx_fbx::Model,
+        tree: &rbx_fbx::Tree,
         content_files: Vec<RelativePathBuf>,
     ) -> anyhow::Result<AssetRef> {
         let path = instance_path(asset_path)?;
-        let data = model.to_rbxm()?;
+        let class = match tree.roots() {
+            [root] => tree.dom().get_by_ref(*root).map(|root| root.class.as_str()),
+            _ => None,
+        };
+        let type_name = type_name(class.context("A model needs one root instance")?);
+        let data = tree.to_rbxm()?;
         self.write(input_name, &path, &data).await?;
         Ok(AssetRef::Local(LocalInstance {
             path,
-            type_name: "Model",
+            type_name,
             content_files,
         }))
     }
