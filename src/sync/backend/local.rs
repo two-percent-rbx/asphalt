@@ -126,7 +126,7 @@ impl Local {
             }
         } else if !new.is_empty() {
             let left_out = "is left out of the generated code: Studio's content folder wasn't found for its new files";
-            let meshes = match model::new_meshes(&tree, &new) {
+            let meshes = match model::new_meshes(&tree, &new, &asset.data) {
                 Ok(meshes) => meshes,
                 Err(err) => {
                     warn!(

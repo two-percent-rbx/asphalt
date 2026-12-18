@@ -135,22 +135,28 @@ pub fn extension(file: &TreeFile) -> &str {
 }
 
 /// A new mesh file of a MeshPart, which Roblox makes a mesh of when the FBX
-/// is uploaded, in a MeshPart named as the part is.
+/// is uploaded, in a MeshPart named after the mesh's node.
 #[derive(Debug, Clone)]
 pub struct NewMesh {
     /// Its index in [`Tree::files`]
     pub file: usize,
-    /// The part's name, which keys it in [`RobloxParts`]
+    /// The name of its node in the FBX, which keys it in [`RobloxParts`]
     pub name: String,
 }
 
-/// The new files, each a mesh of a MeshPart of a name no other has, which is
-/// what Roblox's model of the uploaded FBX can give the ids of. An error
-/// names each file that isn't.
-pub fn new_meshes(tree: &Tree, new: &[usize]) -> anyhow::Result<Vec<NewMesh>> {
+/// The new files of the tree read from `fbx`, each a mesh of a MeshPart
+/// whose node's name no other mesh node in the file has, which is what
+/// Roblox's model of the uploaded FBX can give the ids of. A cage's mesh
+/// counts among the mesh nodes, as Roblox's import may make a MeshPart of it.
+/// An error names each file that isn't.
+pub fn new_meshes(tree: &Tree, new: &[usize], fbx: &[u8]) -> anyhow::Result<Vec<NewMesh>> {
+    let mut node_counts = HashMap::<String, usize>::new();
+    for node in rbx_fbx::fbx_mesh_node_names(fbx)? {
+        *node_counts.entry(node).or_default() += 1;
+    }
+
     let mut meshes = Vec::new();
     let mut problems = Vec::new();
-    let mut names = HashMap::<&str, usize>::new();
     for &index in new {
         let file = &tree.files()[index];
         let path = tree.path(file.instance);
@@ -172,22 +178,18 @@ pub fn new_meshes(tree: &Tree, new: &[usize]) -> anyhow::Result<Vec<NewMesh>> {
             ));
             continue;
         }
-        *names.entry(instance.name.as_str()).or_default() += 1;
+        let count = node_counts.get(&file.node).copied().unwrap_or(0);
+        if count != 1 {
+            problems.push(format!(
+                "{path} has a new mesh in the node {}, which {count} mesh nodes in the file are named, and Roblox's import names its MeshParts after them, so it can't be told apart: rename it in Blender",
+                file.node
+            ));
+            continue;
+        }
         meshes.push(NewMesh {
             file: index,
-            name: instance.name.clone(),
+            name: file.node.clone(),
         });
-    }
-    let mut shared: Vec<_> = names
-        .into_iter()
-        .filter(|(_, count)| *count > 1)
-        .map(|(name, _)| name)
-        .collect();
-    shared.sort_unstable();
-    for name in shared {
-        problems.push(format!(
-            "more than one MeshPart with a new mesh is named {name}, and Roblox's import names its parts after them, so they can't be told apart: rename them"
-        ));
     }
     if !problems.is_empty() {
         bail!("{}", problems.join("; "));
@@ -234,26 +236,8 @@ pub struct Matched {
     pub turned: Vec<String>,
 }
 
-/// The name of the FBX node rbx-fbx writes for an instance named `name`.
-fn node_name(name: &str) -> String {
-    name.replace('\0', "_")
-}
-
-/// `name` without the `.001` Blender adds to a name another object has.
-fn without_blender_number(name: &str) -> &str {
-    match name.rsplit_once('.') {
-        Some((stem, digits))
-            if digits.len() >= 3 && digits.bytes().all(|byte| byte.is_ascii_digit()) =>
-        {
-            stem
-        }
-        _ => name,
-    }
-}
-
 /// Finds Roblox's MeshPart for each new mesh in what Roblox made of the
-/// uploaded FBX. Roblox names each after the mesh's node, which rbx-fbx names
-/// after the part, and Blender may number where another object has its name.
+/// uploaded FBX, which Roblox names after the mesh's node.
 pub fn match_roblox_parts(
     tree: &Tree,
     meshes: &[NewMesh],
@@ -269,32 +253,21 @@ pub fn match_roblox_parts(
     let mut problems = Vec::new();
 
     for mesh in meshes {
-        let node = node_name(&mesh.name);
-        let exact: Vec<_> = roblox_parts
+        let candidates: Vec<_> = roblox_parts
             .iter()
-            .filter(|part| part.name == node)
+            .filter(|part| part.name == mesh.name)
             .collect();
-        let candidates = if exact.is_empty() {
-            roblox_parts
-                .iter()
-                .filter(|part| without_blender_number(&part.name) == node)
-                .collect()
-        } else {
-            exact
-        };
         let roblox_part = match candidates[..] {
             [part] => part,
             [] => {
-                problems.push(format!("it has no MeshPart named {node}"));
+                problems.push(format!("it has no MeshPart named {}", mesh.name));
                 continue;
             }
             _ => {
-                let mut names: Vec<_> = candidates.iter().map(|part| part.name.as_str()).collect();
-                names.sort_unstable();
                 problems.push(format!(
-                    "it has {} MeshParts for {node}: {}",
+                    "it has {} MeshParts named {}",
                     candidates.len(),
-                    names.join(", ")
+                    mesh.name
                 ));
                 continue;
             }
@@ -467,16 +440,17 @@ mod tests {
         rbx_fbx::tree_to_fbx(dom, &[root], &assets).unwrap()
     }
 
-    /// The FBX with each mesh's hash changed, as a mesh edited in Blender has
-    /// another, so rbx-fbx reads each as new.
-    fn with_new_meshes(fbx: &[u8]) -> Vec<u8> {
+    /// The FBX with the hash of each of its first `count` meshes changed, as
+    /// a mesh edited in Blender has another, so rbx-fbx reads each as new.
+    fn with_new_meshes(fbx: &[u8], count: usize) -> Vec<u8> {
         let key = b"roblox_mesh_hash";
         let mut fbx = fbx.to_vec();
         let mut at = 0;
-        while let Some(found) = fbx[at..]
-            .windows(key.len())
-            .position(|window| window == key)
-        {
+        for _ in 0..count {
+            let found = fbx[at..]
+                .windows(key.len())
+                .position(|window| window == key)
+                .expect("the FBX has another mesh");
             let start = at + found + key.len();
             let hash = fbx[start..]
                 .windows(64)
@@ -489,17 +463,15 @@ mod tests {
         fbx
     }
 
+    const WATCH: &[u8] = include_bytes!("../tests/assets/fbx/rigged_watch.fbx");
+
     fn watch() -> Tree {
-        build(
-            include_bytes!("../tests/assets/fbx/rigged_watch.fbx"),
-            &BTreeMap::new(),
-            "watch",
-        )
-        .unwrap()
+        build(WATCH, &BTreeMap::new(), "watch").unwrap()
     }
 
+    /// The watch's new meshes, every one of its meshes.
     fn meshes(tree: &Tree) -> Vec<NewMesh> {
-        new_meshes(tree, &new_files(tree)).unwrap()
+        new_meshes(tree, &new_files(tree), WATCH).unwrap()
     }
 
     fn property<'a>(tree: &'a Tree, name: &str, property: &str) -> &'a Variant {
@@ -642,7 +614,7 @@ mod tests {
     }
 
     #[test]
-    fn matches_a_part_blender_numbered() {
+    fn does_not_take_a_part_of_another_name() {
         let tree = watch();
         let name = meshes(&tree)[0].name.clone();
         let mut roblox = roblox_model(&tree, None);
@@ -652,8 +624,12 @@ mod tests {
             .unwrap()
             .referent();
         roblox.get_by_ref_mut(referent).unwrap().name = format!("{name}.001");
-        let matched = match_roblox_parts(&tree, &meshes(&tree), &roblox).unwrap();
-        assert!(matched.parts.contains_key(&name));
+        let err = match_roblox_parts(&tree, &meshes(&tree), &roblox).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(&format!("no MeshPart named {name}")),
+            "{err}"
+        );
     }
 
     #[test]
@@ -709,23 +685,29 @@ mod tests {
     fn an_edited_mesh_is_new() {
         let parts = [("Blade", 5)];
         let (dom, root) = gear("gear", &parts);
-        let fbx = with_new_meshes(&export(&dom, root, &parts));
+        let fbx = with_new_meshes(&export(&dom, root, &parts), 1);
         let mut tree = build(&fbx, &BTreeMap::new(), "gear").unwrap();
         let new = keep_unchanged(&mut tree);
         assert_eq!(new.len(), 1);
-        let meshes = new_meshes(&tree, &new).unwrap();
+        let meshes = new_meshes(&tree, &new, &fbx).unwrap();
         assert_eq!(meshes[0].name, "Blade");
         assert_eq!(tree.files()[0].previous.as_deref(), Some("rbxassetid://5"));
     }
 
     #[test]
-    fn refuses_new_meshes_roblox_would_name_alike() {
+    fn refuses_a_new_mesh_whose_node_another_mesh_shares() {
         let parts = [("Blade", 5), ("Blade", 6)];
         let (dom, root) = gear("gear", &parts);
-        let fbx = with_new_meshes(&export(&dom, root, &parts));
+        let fbx = with_new_meshes(&export(&dom, root, &parts), 1);
         let tree = build(&fbx, &BTreeMap::new(), "gear").unwrap();
-        let err = new_meshes(&tree, &new_files(&tree)).unwrap_err();
-        assert!(err.to_string().contains("named Blade"), "{err}");
+        let new = new_files(&tree);
+        assert_eq!(new.len(), 1);
+        let err = new_meshes(&tree, &new, &fbx).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("in the node Blade, which 2 mesh nodes"),
+            "{err}"
+        );
     }
 
     #[test]

@@ -256,7 +256,7 @@ async fn process_entry(
                     is_unchanged_tree = true;
                     "wouldn't be uploaded, as each of its files is unchanged".to_string()
                 } else {
-                    model::new_meshes(&tree, &new)
+                    model::new_meshes(&tree, &new, &asset.data)
                         .with_context(|| format!("{} can't be synced to the cloud", asset.path))?;
                     uploaded
                 }

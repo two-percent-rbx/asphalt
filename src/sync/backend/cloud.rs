@@ -13,7 +13,10 @@ use crate::{
 use anyhow::{Context, bail};
 use bytes::Bytes;
 use log::{debug, info, warn};
-use rbx_dom_weak::types::Variant;
+use rbx_dom_weak::{
+    InstanceBuilder, WeakDom,
+    types::{Content, Variant, Vector3},
+};
 use std::{collections::HashMap, env, fmt, hash::Hash as StdHash, sync::Arc};
 use tokio::sync::{Mutex, OnceCell};
 
@@ -171,7 +174,7 @@ impl Cloud {
             });
         }
 
-        let meshes = model::new_meshes(&tree, &new)
+        let meshes = model::new_meshes(&tree, &new, &asset.data)
             .with_context(|| format!("{} can't be synced to the cloud", asset.path))?;
         let lockfile_entry = self.upload(input_name, asset, lockfile_entry).await?;
         self.apply_roblox_model(input_name, asset, tree, &meshes, lockfile_entry.clone())
@@ -232,33 +235,43 @@ impl Cloud {
     }
 }
 
-/// Stands in for Roblox's model of an uploaded FBX in tests: the tree
-/// rbx-fbx reads, each new mesh's part with a made-up mesh id and its size in
-/// centimetres, as Roblox keeps the file's units.
+/// Stands in for Roblox's model of an uploaded FBX in tests: a MeshPart for
+/// each mesh of the tree, named after its node as Roblox's import names it,
+/// with its part's CFrame, a made-up mesh id and its size in centimetres, as
+/// Roblox keeps the file's units.
 async fn stand_in_roblox_model(asset: &Asset) -> anyhow::Result<Bytes> {
-    let mut tree = build_model(asset).await?;
-    let new = model::keep_unchanged(&mut tree);
-    let mut parts = model::RobloxParts::new();
-    let mut meshes = Vec::new();
-    for mesh in model::new_meshes(&tree, &new)? {
-        let file = &tree.files()[mesh.file];
+    let tree = build_model(asset).await?;
+    let mut roblox = WeakDom::new(InstanceBuilder::new("DataModel"));
+    let root = roblox.insert(roblox.root_ref(), InstanceBuilder::new("Model"));
+    for file in tree.files() {
+        if model::extension(file) != "mesh" {
+            continue;
+        }
         let part = tree
             .dom()
             .get_by_ref(file.instance)
             .context("Failed to get a part")?;
-        let Some(Variant::Vector3(size)) = part.properties.get(&"InitialSize".into()) else {
-            bail!("{} has no InitialSize", mesh.name);
-        };
-        let id = Hash::new_from_bytes(&file.bytes).as_u64();
-        parts.insert(
-            mesh.name.clone(),
-            model::RobloxPart {
-                mesh_id: format!("rbxassetid://{id}"),
-                initial_size: [size.x * 100.0, size.y * 100.0, size.z * 100.0],
-            },
-        );
-        meshes.push(mesh);
+        let mut stand_in = InstanceBuilder::new("MeshPart")
+            .with_name(file.node.as_str())
+            .with_property(
+                "MeshContent",
+                Content::from_uri(format!(
+                    "rbxassetid://{}",
+                    Hash::new_from_bytes(&file.bytes).as_u64()
+                )),
+            );
+        if let Some(Variant::Vector3(size)) = part.properties.get(&"InitialSize".into()) {
+            stand_in = stand_in.with_property(
+                "InitialSize",
+                Vector3::new(size.x * 100.0, size.y * 100.0, size.z * 100.0),
+            );
+        }
+        if let Some(cframe) = part.properties.get(&"CFrame".into()) {
+            stand_in = stand_in.with_property("CFrame", cframe.clone());
+        }
+        roblox.insert(root, stand_in);
     }
-    model::apply_roblox_parts(&mut tree, &meshes, &parts)?;
-    Ok(tree.to_rbxm()?.into())
+    let mut data = Vec::new();
+    rbx_binary::to_writer(&mut data, &roblox, &[root])?;
+    Ok(data.into())
 }

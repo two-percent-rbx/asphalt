@@ -415,7 +415,7 @@ fn cloud_refuses_new_meshes_it_cannot_tell_apart_before_uploading() {
     cloud_sync(&project)
         .failure()
         .stderr(contains("models/gear.fbx can't be synced to the cloud"))
-        .stderr(contains("named Blade"))
+        .stderr(contains("in the node Blade, which 2 mesh nodes"))
         .stderr(contains("Uploading").not());
 }
 
@@ -495,7 +495,7 @@ fn dry_run_refuses_new_meshes_it_cannot_tell_apart() {
         .assert()
         .failure()
         .stderr(contains("models/gear.fbx can't be synced to the cloud"))
-        .stderr(contains("named Blade"));
+        .stderr(contains("in the node Blade, which 2 mesh nodes"));
 }
 
 #[test]
@@ -515,7 +515,7 @@ fn local_without_the_content_folder_says_why_new_meshes_are_left_out() {
         .assert()
         .success()
         .stderr(contains("models/gear.fbx is left out"))
-        .stderr(contains("named Blade"));
+        .stderr(contains("in the node Blade, which 2 mesh nodes"));
     model_file(&project).assert(predicates::path::missing());
 }
 
@@ -552,5 +552,101 @@ fn an_image_in_the_fbm_folder_is_read_with_the_fbx_and_not_synced_alone() {
     cloud_sync(&project)
         .failure()
         .stderr(contains("has a new image for TextureContent"))
+        .stderr(contains("Uploading").not());
+}
+
+/// The FBX with the node of the second mesh named `name` renamed to the
+/// name Blender gives it on import, `numbered`, which is as long, and that
+/// mesh's hash changed, as editing it in Blender would leave it.
+fn with_numbered_new_mesh(fbx: &[u8], name: &str, numbered: &str) -> Vec<u8> {
+    assert_eq!(name.len(), numbered.len());
+    let node = [name.as_bytes(), b"\x00\x01Model"].concat();
+    let found: Vec<usize> = fbx
+        .windows(node.len())
+        .enumerate()
+        .filter(|(_, window)| *window == node)
+        .map(|(at, _)| at)
+        .collect();
+    assert_eq!(found.len(), 2, "the FBX has two mesh nodes named {name}");
+    let mut fbx = fbx.to_vec();
+    fbx[found[1]..found[1] + name.len()].copy_from_slice(numbered.as_bytes());
+    let (before, after) = fbx.split_at(found[1]);
+    [before, &with_new_meshes(after, 1)].concat()
+}
+
+#[test]
+fn cloud_takes_the_mesh_of_a_numbered_node_that_shares_its_part_s_name() {
+    let project = Project::new();
+    project.write_config(config());
+    let gear = Gear::new(&[("Wrap.001", 5), ("Wrap.001", 6)]);
+    let fbx = with_numbered_new_mesh(&gear.fbx(), "Wrap.001", "Wrap.002");
+    assert_eq!(
+        rbx_fbx::fbx_mesh_node_names(&fbx).unwrap(),
+        ["Wrap.001", "Wrap.002", "Wall", "Sign"]
+    );
+    let tree = rbx_fbx::fbx_to_tree(&fbx, &BTreeMap::new(), "gear").unwrap();
+    let meshes: Vec<_> = tree
+        .files()
+        .iter()
+        .filter(|file| file.name.ends_with(".mesh"))
+        .map(|file| {
+            let name = &tree.dom().get_by_ref(file.instance).unwrap().name;
+            (
+                name.as_str(),
+                file.node.as_str(),
+                file.is_unchanged,
+                file.previous.clone().unwrap(),
+            )
+        })
+        .collect();
+    let [kept, edited] = &meshes[..] else {
+        panic!("{meshes:?} aren't two meshes");
+    };
+    assert_eq!((kept.0, kept.1, kept.2), ("Wrap.001", "Wrap.001", true));
+    assert_eq!(
+        (edited.0, edited.1, edited.2),
+        ("Wrap.001", "Wrap.002", false)
+    );
+    let source = add_gear(&project, &fbx);
+
+    cloud_sync(&project)
+        .success()
+        .stderr(contains("Uploading models/gear.fbx"))
+        .stderr(contains("Downloading what Roblox made of models/gear.fbx"));
+
+    let dom = read_model(&model_file(&project));
+    let uris: Vec<_> = dom
+        .descendants()
+        .filter(|instance| instance.class == "MeshPart")
+        .map(|part| match part.properties.get(&"MeshContent".into()) {
+            Some(Variant::Content(content)) => content.as_uri().unwrap().to_string(),
+            other => panic!("{} has no MeshContent: {other:?}", part.name),
+        })
+        .collect();
+    let lockfile = lockfile(&project);
+    let parts = lockfile["inputs"]["assets"][&hash(&source)]["parts"]
+        .as_table()
+        .unwrap();
+    assert_eq!(parts.keys().collect::<Vec<_>>(), vec!["Wrap.002"]);
+    let new_uri = parts["Wrap.002"]["mesh_id"].as_str().unwrap();
+    assert_ne!(new_uri, kept.3);
+    assert_ne!(new_uri, edited.3);
+    let mut expected = vec![kept.3.clone(), new_uri.to_string()];
+    let mut uris = uris;
+    expected.sort();
+    uris.sort();
+    assert_eq!(uris, expected);
+}
+
+#[test]
+fn cloud_refuses_a_new_mesh_whose_name_an_unchanged_one_shares() {
+    let project = Project::new();
+    project.write_config(config());
+    let gear = Gear::new(&[("Blade", 5), ("Blade", 6)]);
+    add_gear(&project, &with_new_meshes(&gear.fbx(), 1));
+
+    cloud_sync(&project)
+        .failure()
+        .stderr(contains("in the node Blade, which 2 mesh nodes"))
         .stderr(contains("Uploading").not());
 }

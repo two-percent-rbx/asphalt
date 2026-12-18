@@ -65,4 +65,4 @@ lto = "thin"
 # yet. Until it is, the git dependency above is patched with that checkout, and
 # the rev moves to the pushed commit once it's there.
 [patch."https://github.com/two-percent-rbx/rbx-fbx"]
-rbx-fbx = { path = "C:/Git Repositories/rbx-fbx-worktrees/lights" }
+rbx-fbx = { path = "C:/Git Repositories/rbx-fbx-worktrees/unions" }
