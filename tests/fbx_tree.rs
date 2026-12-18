@@ -581,7 +581,11 @@ fn cloud_takes_the_mesh_of_a_numbered_node_that_shares_its_part_s_name() {
     let gear = Gear::new(&[("Wrap.001", 5), ("Wrap.001", 6)]);
     let fbx = with_numbered_new_mesh(&gear.fbx(), "Wrap.001", "Wrap.002");
     assert_eq!(
-        rbx_fbx::fbx_mesh_node_names(&fbx).unwrap(),
+        rbx_fbx::fbx_mesh_nodes(&fbx)
+            .unwrap()
+            .into_iter()
+            .map(|node| node.name)
+            .collect::<Vec<_>>(),
         ["Wrap.001", "Wrap.002", "Wall", "Sign"]
     );
     let tree = rbx_fbx::fbx_to_tree(&fbx, &BTreeMap::new(), "gear").unwrap();

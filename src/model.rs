@@ -151,8 +151,8 @@ pub struct NewMesh {
 /// An error names each file that isn't.
 pub fn new_meshes(tree: &Tree, new: &[usize], fbx: &[u8]) -> anyhow::Result<Vec<NewMesh>> {
     let mut node_counts = HashMap::<String, usize>::new();
-    for node in rbx_fbx::fbx_mesh_node_names(fbx)? {
-        *node_counts.entry(node).or_default() += 1;
+    for node in rbx_fbx::fbx_mesh_nodes(fbx)? {
+        *node_counts.entry(node.name).or_default() += 1;
     }
 
     let mut meshes = Vec::new();
