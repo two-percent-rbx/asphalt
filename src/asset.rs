@@ -166,15 +166,21 @@ impl Asset {
         Ok(())
     }
 
-    /// Alpha bleeds an image asset. Anything else is left as it is.
+    /// Alpha bleeds an image asset, which then is a PNG. Anything else, and
+    /// an image with no alpha channel, is left as it is.
     pub fn bleed_alpha(&mut self) -> anyhow::Result<()> {
         if let AssetType::Image(_) = self.ty {
             let mut image: DynamicImage = image::load_from_memory(&self.data)?;
+            if !image.color().has_alpha() {
+                return Ok(());
+            }
             alpha_bleed(&mut image);
 
             let mut writer = Cursor::new(Vec::new());
             image.write_to(&mut writer, image::ImageFormat::Png)?;
             self.data = writer.into_inner().into();
+            self.ty = AssetType::Image(ImageType::Png);
+            self.ext = "png".to_string();
         }
 
         Ok(())
@@ -374,5 +380,49 @@ mod tests {
         let mut with_other = asset();
         with_other.set_beside(BTreeMap::from([("a.png".to_string(), b"two".to_vec())]));
         assert_ne!(with_other.hash, with_image.hash);
+    }
+
+    fn encoded(format: image::ImageFormat, alpha: u8) -> Vec<u8> {
+        let image = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            2,
+            2,
+            image::Rgba([9, 8, 7, alpha]),
+        ));
+        let image = if format == image::ImageFormat::Jpeg {
+            image::DynamicImage::ImageRgb8(image.to_rgb8())
+        } else {
+            image
+        };
+        let mut bytes = Cursor::new(Vec::new());
+        image.write_to(&mut bytes, format).unwrap();
+        bytes.into_inner()
+    }
+
+    #[test]
+    fn bleeding_an_image_with_alpha_makes_it_a_png() {
+        let mut asset = Asset::new(
+            "images/icon.bmp".into(),
+            Bytes::from(encoded(image::ImageFormat::Bmp, 0)),
+        )
+        .unwrap();
+        let hash = asset.hash;
+        asset.bleed_alpha().unwrap();
+        assert!(matches!(asset.ty, AssetType::Image(ImageType::Png)));
+        assert_eq!(asset.ext, "png");
+        assert_eq!(asset.hash, hash);
+        assert_eq!(
+            image::guess_format(&asset.data).unwrap(),
+            image::ImageFormat::Png
+        );
+    }
+
+    #[test]
+    fn an_image_without_alpha_is_not_bled() {
+        let jpeg = encoded(image::ImageFormat::Jpeg, 255);
+        let mut asset = Asset::new("images/photo.jpg".into(), Bytes::from(jpeg.clone())).unwrap();
+        asset.bleed_alpha().unwrap();
+        assert!(matches!(asset.ty, AssetType::Image(ImageType::Jpg)));
+        assert_eq!(asset.ext, "jpg");
+        assert_eq!(asset.data, jpeg);
     }
 }
