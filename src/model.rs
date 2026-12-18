@@ -209,6 +209,23 @@ pub struct NewImage {
     pub name: String,
 }
 
+/// The distinct hashes of the bytes of the new files that aren't meshes, in
+/// whatever format.
+pub fn image_hashes(tree: &Tree, new: &[usize]) -> Vec<Hash> {
+    let mut hashes = Vec::new();
+    for &index in new {
+        let file = &tree.files()[index];
+        if extension(file) == "mesh" {
+            continue;
+        }
+        let hash = Hash::new_from_bytes(&file.bytes);
+        if !hashes.contains(&hash) {
+            hashes.push(hash);
+        }
+    }
+    hashes
+}
+
 /// The new images among the new files of the tree. An error names each that
 /// isn't in a format Roblox takes as an upload.
 pub fn new_images(tree: &Tree, new: &[usize]) -> anyhow::Result<Vec<NewImage>> {
@@ -228,8 +245,9 @@ pub fn new_images(tree: &Tree, new: &[usize]) -> anyhow::Result<Vec<NewImage>> {
         }
         if !UPLOAD_IMAGE_EXTENSIONS.contains(&extension.as_str()) {
             problems.push(format!(
-                "{} has a new {} image, and Roblox only takes PNG, JPEG, BMP and TGA images",
+                "{}'s {} is a new {} image, and Roblox only takes PNG, JPEG, BMP and TGA images",
                 tree.path(file.instance),
+                file.property,
                 if extension.is_empty() {
                     "unnamed"
                 } else {

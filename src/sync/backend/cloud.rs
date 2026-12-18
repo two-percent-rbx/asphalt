@@ -210,9 +210,22 @@ impl Cloud {
             });
         }
 
-        let cannot = || format!("{} can't be synced to the cloud", asset.path);
-        let images = model::new_images(&tree, &new).with_context(cannot)?;
-        let meshes = model::new_meshes(&tree, &new, &asset.data).with_context(cannot)?;
+        // A model that's refused keeps the entries of the images it had
+        // uploaded, as one that fails after uploading does.
+        let refuse = |err: anyhow::Error| {
+            let entries: Vec<_> = model::image_hashes(&tree, &new)
+                .into_iter()
+                .filter_map(|hash| Some((hash, lockfile.get(input_name, &hash)?.clone())))
+                .collect();
+            let err = err.context(format!("{} can't be synced to the cloud", asset.path));
+            if entries.is_empty() {
+                err
+            } else {
+                err.context(Uploaded { entries })
+            }
+        };
+        let images = model::new_images(&tree, &new).map_err(refuse)?;
+        let meshes = model::new_meshes(&tree, &new, &asset.data).map_err(refuse)?;
         let new_files = NewFiles {
             tree,
             images,

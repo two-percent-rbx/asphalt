@@ -668,6 +668,98 @@ fn without_embedded_image(fbx: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn cloud_refuses_a_new_image_in_a_format_roblox_does_not_take() {
+    let project = Project::new();
+    project.write_config(config());
+    let fbx = without_embedded_image(&Gear::new(&[("Blade", 5)]).fbx());
+    let [name] = &rbx_fbx::fbx_files_needed(&fbx).unwrap()[..] else {
+        panic!("the FBX names one image beside it");
+    };
+    let named = name.replace(".png", ".gif");
+    assert_ne!(&named, name);
+    let fbx = replace_all(&fbx, name.as_bytes(), named.as_bytes());
+    add_gear(&project, &fbx);
+    project
+        .dir
+        .child("input/models/gear.fbm")
+        .child(&named)
+        .write_binary(b"GIF89a")
+        .unwrap();
+
+    cloud_sync(&project)
+        .failure()
+        .stderr(contains("models/gear.fbx can't be synced to the cloud"))
+        .stderr(contains("Sign's TextureContent is a new gif image"))
+        .stderr(contains("Uploading").not());
+    project
+        .run()
+        .args(["sync", "cloud", "--dry-run"])
+        .assert()
+        .failure()
+        .stderr(contains("models/gear.fbx can't be synced to the cloud"))
+        .stderr(contains("Sign's TextureContent is a new gif image"));
+}
+
+/// `fbx` with each `from` in it changed to `to`, which is as long.
+fn replace_all(fbx: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+    assert_eq!(from.len(), to.len());
+    let mut fbx = fbx.to_vec();
+    let mut at = 0;
+    while at + from.len() <= fbx.len() {
+        if &fbx[at..at + from.len()] == from {
+            fbx[at..at + from.len()].copy_from_slice(to);
+            at += from.len();
+        } else {
+            at += 1;
+        }
+    }
+    fbx
+}
+
+#[test]
+fn cloud_keeps_the_uploaded_image_of_a_model_it_refuses() {
+    let project = Project::new();
+    project.write_config(config());
+    let gear = Gear::new(&[("Blade", 5), ("Blade", 6)]);
+    add_gear(&project, &with_new_image(&gear.fbx()));
+    cloud_sync(&project).success();
+    let id = locked_id(&project, &image(40));
+    assert!(id.is_some());
+
+    add_gear(&project, &with_new_image(&with_new_meshes(&gear.fbx(), 2)));
+    let refused = cloud_sync(&project)
+        .failure()
+        .stderr(contains("in the node Blade, which 2 mesh nodes"));
+    assert_eq!(uploads(&refused), Vec::<String>::new());
+
+    assert_eq!(locked_id(&project, &image(40)), id);
+}
+
+#[test]
+fn cloud_uploads_an_image_two_models_share_once() {
+    let project = Project::new();
+    project.write_config(config());
+    let fbx = with_new_image(&Gear::new(&[("Blade", 5)]).fbx());
+    add_gear(&project, &fbx);
+    project
+        .dir
+        .child("input/models/gear_copy.fbx")
+        .write_binary(&fbx)
+        .unwrap();
+
+    let synced = cloud_sync(&project).success();
+
+    assert_eq!(uploads(&synced).len(), 1, "{:?}", uploads(&synced));
+    let id = format!("rbxassetid://{}", asset_id(&image(40)));
+    for file in ["gear", "gear_copy"] {
+        let model = project
+            .dir
+            .child(format!("output/assets/models/{file}.rbxm"));
+        assert_eq!(uri(&read_model(&model), "Sign", "TextureContent"), id);
+    }
+}
+
+#[test]
 fn cloud_uploads_a_mesh_kept_from_the_content_folder() {
     let project = Project::new();
     project.write_config(config());
