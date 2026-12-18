@@ -2,7 +2,7 @@ use super::content::ContentFolder;
 use crate::{
     asset::{Asset, AssetRef, LocalInstance},
     config::Config,
-    lockfile::LockfileEntry,
+    lockfile::{Lockfile, LockfileEntry},
     model,
 };
 use anyhow::{Context, bail};
@@ -65,9 +65,12 @@ impl Local {
         input_name: &str,
         asset: &Asset,
         lockfile_entry: Option<&LockfileEntry>,
+        lockfile: &Lockfile,
     ) -> anyhow::Result<Option<AssetRef>> {
         if asset.is_fbx_model() {
-            return self.sync_fbx_model(input_name, asset, lockfile_entry).await;
+            return self
+                .sync_fbx_model(input_name, asset, lockfile_entry, lockfile)
+                .await;
         }
 
         if !asset.is_instance() {
@@ -89,12 +92,14 @@ impl Local {
 
     /// Builds the instance tree of an FBX. Each file rbx-fbx read unchanged
     /// keeps the URI it had, and each new one is written to Studio's content
-    /// folder, or else given the mesh the lockfile says Roblox made of it.
+    /// folder, or else given the mesh the lockfile says Roblox made of it, or
+    /// the id the lockfile has for the image.
     async fn sync_fbx_model(
         &self,
         input_name: &str,
         asset: &Asset,
         lockfile_entry: Option<&LockfileEntry>,
+        lockfile: &Lockfile,
     ) -> anyhow::Result<Option<AssetRef>> {
         let mut tree = match build_model(asset).await {
             Ok(tree) => tree,
@@ -126,8 +131,10 @@ impl Local {
             }
         } else if !new.is_empty() {
             let left_out = "is left out of the generated code: Studio's content folder wasn't found for its new files";
-            let meshes = match model::new_meshes(&tree, &new, &asset.data) {
-                Ok(meshes) => meshes,
+            let (meshes, images) = match model::new_meshes(&tree, &new, &asset.data)
+                .and_then(|meshes| Ok((meshes, model::new_images(&tree, &new)?)))
+            {
+                Ok(new_files) => new_files,
                 Err(err) => {
                     warn!(
                         "{} {left_out}, and they can't take what Roblox made of them: {err:#}",
@@ -136,18 +143,36 @@ impl Local {
                     return Ok(None);
                 }
             };
-            match lockfile_entry {
-                Some(entry) if model::has_every_part(&meshes, &entry.parts) => {
-                    model::apply_roblox_parts(&mut tree, &meshes, &entry.parts)?;
-                }
-                _ => {
-                    warn!(
-                        "{} {left_out}, and the lockfile doesn't have what Roblox made of them",
-                        asset.path
-                    );
-                    return Ok(None);
+            let mut ids = HashMap::new();
+            for image in &images {
+                match lockfile.get(input_name, &image.hash) {
+                    Some(entry) => {
+                        ids.insert(image.hash, entry.asset_id);
+                    }
+                    None => {
+                        warn!(
+                            "{} {left_out}, and the lockfile doesn't have the id of its image {}",
+                            asset.path, image.name
+                        );
+                        return Ok(None);
+                    }
                 }
             }
+            if !meshes.is_empty() {
+                match lockfile_entry {
+                    Some(entry) if model::has_every_part(&meshes, &entry.parts) => {
+                        model::apply_roblox_parts(&mut tree, &meshes, &entry.parts)?;
+                    }
+                    _ => {
+                        warn!(
+                            "{} {left_out}, and the lockfile doesn't have what Roblox made of them",
+                            asset.path
+                        );
+                        return Ok(None);
+                    }
+                }
+            }
+            model::apply_image_ids(&mut tree, &images, &ids)?;
         }
 
         Ok(Some(

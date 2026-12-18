@@ -60,6 +60,8 @@ struct Gear {
     parts: Vec<(&'static str, u64)>,
     /// What each part's mesh URI starts with, before its id
     scheme: &'static str,
+    /// The red of the image `rbxassetid://40`
+    red: u8,
 }
 
 impl Gear {
@@ -101,7 +103,30 @@ impl Gear {
             dom,
             parts: parts.to_vec(),
             scheme,
+            red: 40,
         }
+    }
+
+    /// A second decal of the image `rbxassetid://40`, on the same block.
+    fn with_poster(mut self) -> Self {
+        let wall = self
+            .dom
+            .descendants()
+            .find(|instance| instance.name == "Wall")
+            .unwrap()
+            .referent();
+        self.dom.insert(
+            wall,
+            InstanceBuilder::new("Decal")
+                .with_name("Poster")
+                .with_property("TextureContent", Content::from_uri("rbxassetid://40")),
+        );
+        self
+    }
+
+    fn with_red(mut self, red: u8) -> Self {
+        self.red = red;
+        self
     }
 
     fn root(&self) -> rbx_dom_weak::types::Ref {
@@ -122,9 +147,10 @@ impl Gear {
                 triangle(*id as f32),
             );
         }
-        assets
-            .0
-            .insert(rbx_fbx::AssetKey::Uri("rbxassetid://40".into()), image(40));
+        assets.0.insert(
+            rbx_fbx::AssetKey::Uri("rbxassetid://40".into()),
+            image(self.red),
+        );
         rbx_fbx::tree_to_fbx(&self.dom, &[self.root()], &assets).unwrap()
     }
 }
@@ -156,8 +182,41 @@ fn with_new_meshes(fbx: &[u8], count: usize) -> Vec<u8> {
     change_hashes(fbx, b"roblox_mesh_hash", count)
 }
 
+fn with_new_images(fbx: &[u8], count: usize) -> Vec<u8> {
+    change_hashes(fbx, b"TextureContent;rbxassetid://40;", count)
+}
+
 fn with_new_image(fbx: &[u8]) -> Vec<u8> {
-    change_hashes(fbx, b"TextureContent;rbxassetid://40;", 1)
+    with_new_images(fbx, 1)
+}
+
+/// The id the test uploader gives a file of `bytes`: its hash.
+fn asset_id(bytes: &[u8]) -> u64 {
+    let hash = blake3::hash(bytes);
+    let mut id = [0; 8];
+    id.copy_from_slice(&hash.as_bytes()[..8]);
+    id[0] &= 0x7f;
+    u64::from_be_bytes(id)
+}
+
+/// The id the lockfile has for a file of `bytes`, if it has one.
+fn locked_id(project: &Project, bytes: &[u8]) -> Option<i64> {
+    lockfile(project)
+        .get("inputs")?
+        .get("assets")?
+        .get(blake3::hash(bytes).to_string())?
+        .get("asset_id")?
+        .as_integer()
+}
+
+fn uploads(assert: &assert_cmd::assert::Assert) -> Vec<String> {
+    String::from_utf8_lossy(&assert.get_output().stderr)
+        .lines()
+        .filter_map(|line| {
+            line.split_once("Uploading ")
+                .map(|(_, name)| name.to_string())
+        })
+        .collect()
 }
 
 /// The names of the instances rbx-fbx reads a new file for from `fbx`.
@@ -420,16 +479,175 @@ fn cloud_refuses_new_meshes_it_cannot_tell_apart_before_uploading() {
 }
 
 #[test]
-fn cloud_refuses_a_new_image_before_uploading() {
+fn cloud_uploads_a_new_image_of_a_tree_and_not_its_fbx() {
     let project = Project::new();
     project.write_config(config());
     let gear = Gear::new(&[("Blade", 5)]);
-    add_gear(&project, &with_new_image(&gear.fbx()));
+    let fbx = with_new_image(&gear.fbx());
+    add_gear(&project, &fbx);
+    let id = asset_id(&image(40));
+
+    project
+        .run()
+        .args(["sync", "cloud", "--dry-run"])
+        .assert()
+        .failure()
+        .stderr(contains(
+            "Dry run: image gear.Sign.TextureContent.png of model models/gear.fbx would be uploaded",
+        ))
+        .stderr(contains(
+            "Dry run: model models/gear.fbx wouldn't be uploaded, as it has no new meshes",
+        ))
+        .stderr(contains("Dry run: 1 new assets would be synced"));
+
+    let first = cloud_sync(&project)
+        .success()
+        .stderr(contains("Uploading models/gear.fbx").not())
+        .stderr(contains("Downloading").not());
+    assert_eq!(uploads(&first), ["gear.Sign.TextureContent.png"]);
+
+    let dom = read_model(&model_file(&project));
+    assert_eq!(
+        uri(&dom, "Sign", "TextureContent"),
+        format!("rbxassetid://{id}")
+    );
+    assert_eq!(uri(&dom, "Blade", "MeshContent"), "rbxassetid://5");
+    assert_eq!(locked_id(&project, &image(40)), Some(id as i64));
+    assert_eq!(locked_id(&project, &fbx), None);
+    assert!(content_files(&project).is_empty());
+
+    let model = fs::read(model_file(&project)).unwrap();
+    let second = cloud_sync(&project).success();
+    assert_eq!(uploads(&second), Vec::<String>::new());
+    assert_eq!(model, fs::read(model_file(&project)).unwrap());
+    assert_eq!(locked_id(&project, &image(40)), Some(id as i64));
+
+    project
+        .run()
+        .args(["sync", "cloud", "--dry-run"])
+        .assert()
+        .success()
+        .stderr(contains(format!(
+            "Dry run: image gear.Sign.TextureContent.png of model models/gear.fbx is uploaded as {id}"
+        )))
+        .stderr(contains(
+            "Dry run: model models/gear.fbx wouldn't be uploaded, as it has no new meshes",
+        ));
+}
+
+#[test]
+fn cloud_uploads_a_changed_image_again_and_forgets_the_old_one() {
+    let project = Project::new();
+    project.write_config(config());
+    add_gear(&project, &with_new_image(&Gear::new(&[("Blade", 5)]).fbx()));
+    cloud_sync(&project).success();
+    assert!(locked_id(&project, &image(40)).is_some());
+
+    add_gear(
+        &project,
+        &with_new_image(&Gear::new(&[("Blade", 5)]).with_red(41).fbx()),
+    );
+    let changed = cloud_sync(&project).success();
+
+    assert_eq!(uploads(&changed), ["gear.Sign.TextureContent.png"]);
+    let dom = read_model(&model_file(&project));
+    assert_eq!(
+        uri(&dom, "Sign", "TextureContent"),
+        format!("rbxassetid://{}", asset_id(&image(41)))
+    );
+    assert_eq!(locked_id(&project, &image(40)), None);
+    assert!(locked_id(&project, &image(41)).is_some());
+}
+
+#[test]
+fn cloud_uploads_an_image_two_parts_share_once() {
+    let project = Project::new();
+    project.write_config(config());
+    let gear = Gear::new(&[("Blade", 5)]).with_poster();
+    let fbx = with_new_images(&gear.fbx(), 2);
+    assert_eq!(new_file_owners(&fbx).len(), 2);
+    add_gear(&project, &fbx);
+
+    let first = cloud_sync(&project).success();
+
+    assert_eq!(uploads(&first).len(), 1, "{:?}", uploads(&first));
+    let dom = read_model(&model_file(&project));
+    let id = format!("rbxassetid://{}", asset_id(&image(40)));
+    assert_eq!(uri(&dom, "Sign", "TextureContent"), id);
+    assert_eq!(uri(&dom, "Poster", "TextureContent"), id);
+}
+
+#[test]
+fn cloud_uploads_the_fbx_and_the_image_of_a_tree_with_both_new() {
+    let project = Project::new();
+    project.write_config(config());
+    let gear = Gear::new(&[("Blade", 5), ("Hilt", 6)]);
+    let fbx = with_new_image(&with_new_meshes(&gear.fbx(), 1));
+    let source = add_gear(&project, &fbx);
+    let id = asset_id(&image(40));
+
+    project
+        .run()
+        .args(["sync", "cloud", "--dry-run"])
+        .assert()
+        .failure()
+        .stderr(contains(
+            "Dry run: image gear.Sign.TextureContent.png of model models/gear.fbx would be uploaded",
+        ))
+        .stderr(contains("Dry run: model models/gear.fbx would be uploaded"));
+
+    let first = cloud_sync(&project)
+        .success()
+        .stderr(contains("Downloading what Roblox made of models/gear.fbx"));
+    let mut uploaded = uploads(&first);
+    uploaded.sort();
+    assert_eq!(
+        uploaded,
+        ["gear.Sign.TextureContent.png", "models/gear.fbx"]
+    );
+
+    let dom = read_model(&model_file(&project));
+    assert_eq!(
+        uri(&dom, "Sign", "TextureContent"),
+        format!("rbxassetid://{id}")
+    );
+    for name in ["Blade", "Hilt"] {
+        assert!(uri(&dom, name, "MeshContent").starts_with("rbxassetid://"));
+    }
+    assert_eq!(locked_id(&project, &image(40)), Some(id as i64));
+    let entry = &lockfile(&project)["inputs"]["assets"][&hash(&source)];
+    assert!(entry["asset_id"].as_integer().is_some());
+
+    let model = fs::read(model_file(&project)).unwrap();
+    let second = cloud_sync(&project)
+        .success()
+        .stderr(contains("Downloading").not());
+    assert_eq!(uploads(&second), Vec::<String>::new());
+    assert_eq!(model, fs::read(model_file(&project)).unwrap());
+}
+
+#[test]
+fn cloud_keeps_the_uploads_of_a_tree_it_could_not_write() {
+    let project = Project::new();
+    let mut config = config();
+    config["inputs"]["assets"]
+        .as_table_mut()
+        .unwrap()
+        .insert("output_basename".into(), "init".into());
+    project.write_config(config);
+    let gear = Gear::new(&[("Blade", 5), ("Hilt", 6)]);
+    let fbx = with_new_image(&with_new_meshes(&gear.fbx(), 1));
+    add_gear(&project, &fbx);
 
     cloud_sync(&project)
         .failure()
-        .stderr(contains("has a new image for TextureContent"))
-        .stderr(contains("Uploading").not());
+        .stderr(contains("but its model couldn't be built"));
+
+    assert_eq!(
+        locked_id(&project, &image(40)),
+        Some(asset_id(&image(40)) as i64)
+    );
+    assert_eq!(locked_id(&project, &fbx), Some(asset_id(&fbx) as i64));
 }
 
 /// The FBX with its image's bytes taken out, as Blender exports it without
@@ -537,10 +755,10 @@ fn an_image_in_the_fbm_folder_is_read_with_the_fbx_and_not_synced_alone() {
     let content = content_folder(&project).unwrap();
     let content_name = content.file_name().unwrap().to_string_lossy().to_string();
     let dom = read_model(&model_file(&project));
-    let uri = uri(&dom, "Sign", "TextureContent");
-    let file = uri
+    let sign = uri(&dom, "Sign", "TextureContent");
+    let file = sign
         .strip_prefix(&format!("rbxasset://{content_name}/"))
-        .unwrap_or_else(|| panic!("Sign reads {uri}"));
+        .unwrap_or_else(|| panic!("Sign reads {sign}"));
     assert_eq!(fs::read(content.join(file)).unwrap(), image(99));
     assert_eq!(content_files(&project), vec![file.to_string()]);
     project
@@ -549,10 +767,97 @@ fn an_image_in_the_fbm_folder_is_read_with_the_fbx_and_not_synced_alone() {
         .assert(contains("gear.fbm").not())
         .assert(contains(name.as_str()).not());
 
-    cloud_sync(&project)
-        .failure()
-        .stderr(contains("has a new image for TextureContent"))
-        .stderr(contains("Uploading").not());
+    let uploaded = cloud_sync(&project).success();
+    assert_eq!(uploads(&uploaded), ["gear.Sign.TextureContent.png"]);
+    let dom = read_model(&model_file(&project));
+    assert_eq!(
+        uri(&dom, "Sign", "TextureContent"),
+        format!("rbxassetid://{}", asset_id(&image(99)))
+    );
+    assert!(locked_id(&project, &image(99)).is_some());
+}
+
+#[test]
+fn cloud_uploads_a_changed_image_beside_the_fbx_again() {
+    let project = Project::new();
+    project.write_config(config());
+    let fbx = without_embedded_image(&Gear::new(&[("Blade", 5)]).fbx());
+    let [name] = &rbx_fbx::fbx_files_needed(&fbx).unwrap()[..] else {
+        panic!("the FBX names one image beside it");
+    };
+    add_gear(&project, &fbx);
+    let beside = project.dir.child("input/models/gear.fbm").child(name);
+
+    beside.write_binary(&image(99)).unwrap();
+    cloud_sync(&project).success();
+    beside.write_binary(&image(98)).unwrap();
+    let again = cloud_sync(&project).success();
+
+    assert_eq!(uploads(&again), ["gear.Sign.TextureContent.png"]);
+    let dom = read_model(&model_file(&project));
+    assert_eq!(
+        uri(&dom, "Sign", "TextureContent"),
+        format!("rbxassetid://{}", asset_id(&image(98)))
+    );
+    assert_eq!(locked_id(&project, &image(99)), None);
+}
+
+#[test]
+fn cloud_keeps_the_id_of_an_unchanged_image_beside_the_fbx() {
+    let project = Project::new();
+    project.write_config(config());
+    let fbx = without_embedded_image(&Gear::new(&[("Blade", 5)]).fbx());
+    let [name] = &rbx_fbx::fbx_files_needed(&fbx).unwrap()[..] else {
+        panic!("the FBX names one image beside it");
+    };
+    add_gear(&project, &fbx);
+    project
+        .dir
+        .child("input/models/gear.fbm")
+        .child(name)
+        .write_binary(&image(40))
+        .unwrap();
+
+    let synced = cloud_sync(&project).success();
+
+    assert_eq!(uploads(&synced), Vec::<String>::new());
+    let dom = read_model(&model_file(&project));
+    assert_eq!(uri(&dom, "Sign", "TextureContent"), "rbxassetid://40");
+}
+
+#[test]
+fn local_without_the_content_folder_takes_the_uploaded_id_of_an_image() {
+    let project = Project::new();
+    project.write_config(config());
+    add_gear(&project, &with_new_image(&Gear::new(&[("Blade", 5)]).fbx()));
+    let missing = project.content.path().join("missing");
+
+    project
+        .run()
+        .env("ASPHALT_CONTENT_PATH", &missing)
+        .args(["sync", "local"])
+        .assert()
+        .success()
+        .stderr(contains("models/gear.fbx is left out"))
+        .stderr(contains(
+            "the lockfile doesn't have the id of its image gear.Sign.TextureContent.png",
+        ));
+    model_file(&project).assert(predicates::path::missing());
+
+    cloud_sync(&project).success();
+    fs::remove_file(model_file(&project)).unwrap();
+    project
+        .run()
+        .env("ASPHALT_CONTENT_PATH", &missing)
+        .args(["sync", "local"])
+        .assert()
+        .success();
+
+    let dom = read_model(&model_file(&project));
+    assert_eq!(
+        uri(&dom, "Sign", "TextureContent"),
+        format!("rbxassetid://{}", asset_id(&image(40)))
+    );
 }
 
 /// The FBX with the node of the second mesh named `name` renamed to the

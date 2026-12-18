@@ -1,6 +1,7 @@
 //! Instance trees that rbx-fbx reads from FBX models, and the meshes Roblox
 //! made of the same FBX when it was uploaded.
 
+use crate::hash::Hash;
 use anyhow::{Context, bail};
 use log::warn;
 use rbx_dom_weak::{
@@ -87,7 +88,7 @@ pub fn paths_beside(fbx_path: &Path, fbx: &[u8]) -> Vec<(String, PathBuf)> {
             None => {
                 warn!(
                     "{} names the file {name:?} beside it, which isn't beside it or in its .fbm folder",
-                    fbx_path.display()
+                    fbx_path.file_name().unwrap_or_default().to_string_lossy()
                 );
                 None
             }
@@ -144,11 +145,11 @@ pub struct NewMesh {
     pub name: String,
 }
 
-/// The new files of the tree read from `fbx`, each a mesh of a MeshPart
-/// whose node's name no other mesh node in the file has, which is what
-/// Roblox's model of the uploaded FBX can give the ids of. A cage's mesh
-/// counts among the mesh nodes, as Roblox's import may make a MeshPart of it.
-/// An error names each file that isn't.
+/// The new meshes among the new files of the tree read from `fbx`, each a
+/// mesh of a MeshPart whose node's name no other mesh node in the file has,
+/// which is what Roblox's model of the uploaded FBX can give the ids of. A
+/// cage's mesh counts among the mesh nodes, as Roblox's import may make a
+/// MeshPart of it. An error names each mesh that isn't.
 pub fn new_meshes(tree: &Tree, new: &[usize], fbx: &[u8]) -> anyhow::Result<Vec<NewMesh>> {
     let mut node_counts = HashMap::<String, usize>::new();
     for node in rbx_fbx::fbx_mesh_nodes(fbx)? {
@@ -159,18 +160,14 @@ pub fn new_meshes(tree: &Tree, new: &[usize], fbx: &[u8]) -> anyhow::Result<Vec<
     let mut problems = Vec::new();
     for &index in new {
         let file = &tree.files()[index];
+        if extension(file) != "mesh" {
+            continue;
+        }
         let path = tree.path(file.instance);
         let instance = tree
             .dom()
             .get_by_ref(file.instance)
             .context("Failed to get a file's instance")?;
-        if extension(file) != "mesh" {
-            problems.push(format!(
-                "{path} has a new image for {}, and only sync local writes a model's images",
-                file.property
-            ));
-            continue;
-        }
         if instance.class != "MeshPart" {
             problems.push(format!(
                 "{path} is a {} with a new mesh, and only a MeshPart's is taken from Roblox's import",
@@ -195,6 +192,84 @@ pub fn new_meshes(tree: &Tree, new: &[usize], fbx: &[u8]) -> anyhow::Result<Vec<
         bail!("{}", problems.join("; "));
     }
     Ok(meshes)
+}
+
+/// The extensions of the images Roblox takes as uploads.
+const UPLOAD_IMAGE_EXTENSIONS: [&str; 4] = ["png", "jpg", "bmp", "tga"];
+
+/// A new image file of the tree, which is uploaded as an image of its own.
+#[derive(Debug, Clone)]
+pub struct NewImage {
+    /// Its index in [`Tree::files`]
+    pub file: usize,
+    /// The hash of its bytes, which keys its id in the lockfile
+    pub hash: Hash,
+    /// The name it's uploaded under, made of the model's, its instance's and
+    /// its property's: a file name, never a path
+    pub name: String,
+}
+
+/// The new images among the new files of the tree. An error names each that
+/// isn't in a format Roblox takes as an upload.
+pub fn new_images(tree: &Tree, new: &[usize]) -> anyhow::Result<Vec<NewImage>> {
+    let model = match tree.roots() {
+        [root] => tree.dom().get_by_ref(*root).map(|root| root.name.as_str()),
+        _ => None,
+    }
+    .context("Failed to get the model's root")?;
+
+    let mut images = Vec::new();
+    let mut problems = Vec::new();
+    for &index in new {
+        let file = &tree.files()[index];
+        let extension = extension(file).to_ascii_lowercase();
+        if extension == "mesh" {
+            continue;
+        }
+        if !UPLOAD_IMAGE_EXTENSIONS.contains(&extension.as_str()) {
+            problems.push(format!(
+                "{} has a new {} image, and Roblox only takes PNG, JPEG, BMP and TGA images",
+                tree.path(file.instance),
+                if extension.is_empty() {
+                    "unnamed"
+                } else {
+                    &extension
+                },
+            ));
+            continue;
+        }
+        let instance = tree
+            .dom()
+            .get_by_ref(file.instance)
+            .context("Failed to get a file's instance")?;
+        images.push(NewImage {
+            file: index,
+            hash: Hash::new_from_bytes(&file.bytes),
+            name: format!("{model}.{}.{}.{extension}", instance.name, file.property)
+                .replace(['/', '\\'], "_"),
+        });
+    }
+    if !problems.is_empty() {
+        bail!("{}", problems.join("; "));
+    }
+    Ok(images)
+}
+
+/// Gives each new image the id its hash has in `ids`, which has one for each.
+pub fn apply_image_ids(
+    tree: &mut Tree,
+    images: &[NewImage],
+    ids: &HashMap<Hash, u64>,
+) -> anyhow::Result<()> {
+    for image in images {
+        let id = ids
+            .get(&image.hash)
+            .with_context(|| format!("No id was found for the image {}", image.name))?;
+        let file = &tree.files()[image.file];
+        let (instance, property) = (file.instance, file.property.clone());
+        tree.set_content(instance, &property, &format!("rbxassetid://{id}"));
+    }
+    Ok(())
 }
 
 /// Whether `parts` has a part for each new mesh.
@@ -811,5 +886,148 @@ mod tests {
             paths_beside(&path, &fbx),
             vec![(name.clone(), fbm.join(name))]
         );
+    }
+
+    /// A 1 by 1 PNG of the colour `red`, 0, 0.
+    fn png(red: u8) -> Vec<u8> {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(1, 1, image::Rgba([red, 0, 0, 255]))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        png.into_inner()
+    }
+
+    /// The FBX of a model `signs` of three decals, two of them of the image
+    /// `rbxassetid://40`, with the hash of each image changed, as editing it
+    /// in Blender would leave it: every image is new.
+    fn signs() -> Vec<u8> {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.insert(
+            dom.root_ref(),
+            InstanceBuilder::new("Model").with_name("signs"),
+        );
+        let wall = dom.insert(root, InstanceBuilder::new("Part").with_name("Wall"));
+        for (name, id) in [("Sign", 40), ("Poster", 40), ("Banner", 41)] {
+            dom.insert(
+                wall,
+                InstanceBuilder::new("Decal").with_name(name).with_property(
+                    "TextureContent",
+                    Content::from_uri(format!("rbxassetid://{id}")),
+                ),
+            );
+        }
+        let mut assets = rbx_fbx::Assets::new();
+        for id in [40, 41] {
+            assets.0.insert(
+                rbx_fbx::AssetKey::Uri(format!("rbxassetid://{id}")),
+                png(id as u8),
+            );
+        }
+        let fbx = rbx_fbx::tree_to_fbx(&dom, &[root], &assets).unwrap();
+        let key = b"TextureContent;rbxassetid://";
+        let mut fbx = fbx;
+        let mut at = 0;
+        for _ in 0..3 {
+            let found = fbx[at..]
+                .windows(key.len())
+                .position(|window| window == key)
+                .expect("the FBX has another image");
+            let start = at + found + key.len();
+            let hash = fbx[start..]
+                .windows(64)
+                .position(|window| window.iter().all(u8::is_ascii_hexdigit))
+                .expect("the hash follows its id");
+            let byte = &mut fbx[start + hash];
+            *byte = if *byte == b'0' { b'1' } else { b'0' };
+            at = start + hash + 64;
+        }
+        fbx
+    }
+
+    #[test]
+    fn a_new_image_is_uploaded_under_a_name_of_its_model_and_property() {
+        let fbx = signs();
+        let mut tree = build(&fbx, &BTreeMap::new(), "signs").unwrap();
+        let new = keep_unchanged(&mut tree);
+        assert_eq!(new.len(), 3);
+        assert!(new_meshes(&tree, &new, &fbx).unwrap().is_empty());
+
+        let images = new_images(&tree, &new).unwrap();
+        let mut names: Vec<_> = images.iter().map(|image| image.name.as_str()).collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "signs.Banner.TextureContent.png",
+                "signs.Poster.TextureContent.png",
+                "signs.Sign.TextureContent.png",
+            ]
+        );
+        let hash_of = |name: &str| {
+            images
+                .iter()
+                .find(|image| image.name.contains(name))
+                .unwrap()
+                .hash
+        };
+        assert_eq!(hash_of("Sign"), hash_of("Poster"));
+        assert_ne!(hash_of("Sign"), hash_of("Banner"));
+        assert_eq!(hash_of("Sign"), Hash::new_from_bytes(&png(40)));
+    }
+
+    #[test]
+    fn a_new_image_takes_the_id_its_hash_has() {
+        let fbx = signs();
+        let mut tree = build(&fbx, &BTreeMap::new(), "signs").unwrap();
+        let new = keep_unchanged(&mut tree);
+        let images = new_images(&tree, &new).unwrap();
+        let ids = HashMap::from([
+            (Hash::new_from_bytes(&png(40)), 7),
+            (Hash::new_from_bytes(&png(41)), 8),
+        ]);
+
+        apply_image_ids(&mut tree, &images, &ids).unwrap();
+
+        let uri = |name| property(&tree, name, "TextureContent").clone();
+        for (name, id) in [("Sign", 7), ("Poster", 7), ("Banner", 8)] {
+            assert_eq!(
+                uri(name),
+                Variant::Content(Content::from_uri(format!("rbxassetid://{id}")))
+            );
+        }
+
+        let err = apply_image_ids(&mut tree, &images, &HashMap::new()).unwrap_err();
+        assert!(err.to_string().contains("No id was found"), "{err}");
+    }
+
+    #[test]
+    fn a_name_made_of_a_path_is_a_file_name() {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.insert(
+            dom.root_ref(),
+            InstanceBuilder::new("Model").with_name("signs"),
+        );
+        let wall = dom.insert(root, InstanceBuilder::new("Part").with_name("Wall"));
+        dom.insert(
+            wall,
+            InstanceBuilder::new("Decal")
+                .with_name("a/b\\c")
+                .with_property("TextureContent", Content::from_uri("rbxassetid://40")),
+        );
+        let mut assets = rbx_fbx::Assets::new();
+        assets
+            .0
+            .insert(rbx_fbx::AssetKey::Uri("rbxassetid://40".into()), png(40));
+        let mut fbx = rbx_fbx::tree_to_fbx(&dom, &[root], &assets).unwrap();
+        let at = fbx
+            .windows(b"TextureContent;rbxassetid://40;".len())
+            .position(|window| window == b"TextureContent;rbxassetid://40;")
+            .unwrap()
+            + b"TextureContent;rbxassetid://40;".len();
+        fbx[at] = if fbx[at] == b'0' { b'1' } else { b'0' };
+
+        let tree = build(&fbx, &BTreeMap::new(), "signs").unwrap();
+        let images = new_images(&tree, &new_files(&tree)).unwrap();
+        assert_eq!(images[0].name, "signs.a_b_c.TextureContent.png");
     }
 }

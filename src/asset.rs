@@ -159,7 +159,16 @@ impl Asset {
                 .into();
         }
 
-        if bleed && let AssetType::Image(_) = self.ty {
+        if bleed {
+            self.bleed_alpha()?;
+        }
+
+        Ok(())
+    }
+
+    /// Alpha bleeds an image asset. Anything else is left as it is.
+    pub fn bleed_alpha(&mut self) -> anyhow::Result<()> {
+        if let AssetType::Image(_) = self.ty {
             let mut image: DynamicImage = image::load_from_memory(&self.data)?;
             alpha_bleed(&mut image);
 

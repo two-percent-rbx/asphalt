@@ -6,7 +6,7 @@ use crate::{
     asset::{Asset, AssetRef},
     config::Config,
     hash::Hash,
-    lockfile::LockfileEntry,
+    lockfile::{Lockfile, LockfileEntry},
     model,
     web_api::WebApiClient,
 };
@@ -17,15 +17,19 @@ use rbx_dom_weak::{
     InstanceBuilder, WeakDom,
     types::{Content, Variant, Vector3},
 };
+use relative_path::RelativePathBuf;
 use std::{collections::HashMap, env, fmt, hash::Hash as StdHash, sync::Arc};
 use tokio::sync::{Mutex, OnceCell};
 
 /// Uploads each asset. An FBX model is read with rbx-fbx: one whose files
-/// are all unchanged keeps their ids and isn't uploaded, and one with new
-/// meshes is uploaded, its new meshes given those Roblox made of the upload.
-/// Either is written to the input's folder module as `sync local` writes it.
+/// are all unchanged keeps their ids and isn't uploaded. Each of its new
+/// images is uploaded as an image, and the FBX itself if it has new meshes,
+/// which are given those Roblox made of the upload. It's written to the
+/// input's folder module as `sync local` writes it.
 pub struct Cloud {
     client: WebApiClient,
+    /// Whether each input alpha bleeds its images
+    bleed: HashMap<String, bool>,
     /// The folder modules, or why they can't be used, which only matters
     /// once a model is written
     folders: Result<InstanceFolders, String>,
@@ -50,24 +54,45 @@ pub struct Synced {
     pub asset_ref: AssetRef,
     /// None for an instance model, which isn't uploaded
     pub lockfile_entry: Option<LockfileEntry>,
+    /// What the lockfile keeps of each new image of a model, by the hash of
+    /// its bytes, whether it was uploaded now or before
+    pub images: Vec<(Hash, LockfileEntry)>,
 }
 
-/// The context of an error after an asset was uploaded, which carries what the
-/// lockfile keeps of it under its hash, so it isn't uploaded again.
+/// The context of an error after assets were uploaded, which carries what the
+/// lockfile keeps of each under its hash, so it isn't uploaded again.
 #[derive(Debug)]
 pub struct Uploaded {
-    pub hash: Hash,
-    pub lockfile_entry: LockfileEntry,
+    pub entries: Vec<(Hash, LockfileEntry)>,
 }
 
 impl fmt::Display for Uploaded {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let ids: Vec<String> = self
+            .entries
+            .iter()
+            .map(|(_, entry)| entry.asset_id.to_string())
+            .collect();
         write!(
             f,
             "Uploaded as {}, but its model couldn't be built",
-            self.lockfile_entry.asset_id
+            ids.join(", ")
         )
     }
+}
+
+/// What a model's sync has uploaded or found in the lockfile so far.
+#[derive(Default)]
+struct Kept {
+    images: Vec<(Hash, LockfileEntry)>,
+    model: Option<LockfileEntry>,
+}
+
+/// The new files of an FBX model's tree, and the tree they go into.
+struct NewFiles {
+    tree: rbx_fbx::Tree,
+    images: Vec<model::NewImage>,
+    meshes: Vec<model::NewMesh>,
 }
 
 impl Cloud {
@@ -80,6 +105,11 @@ impl Cloud {
                 params.creator,
                 params.expected_price,
             ),
+            bleed: config
+                .inputs
+                .iter()
+                .map(|(name, input)| (name.clone(), input.bleed))
+                .collect(),
             folders: InstanceFolders::new(config).map_err(|err| format!("{err:#}")),
             uploads: Mutex::new(HashMap::new()),
             downloads: Mutex::new(HashMap::new()),
@@ -91,11 +121,13 @@ impl Cloud {
         input_name: &str,
         asset: &Asset,
         lockfile_entry: Option<&LockfileEntry>,
+        lockfile: &Lockfile,
     ) -> anyhow::Result<Synced> {
         if asset.is_instance_model {
             return Ok(Synced {
                 asset_ref: self.folders()?.write_instance(input_name, asset).await?,
                 lockfile_entry: None,
+                images: Vec::new(),
             });
         }
 
@@ -103,7 +135,7 @@ impl Cloud {
             match build_model(asset).await {
                 Ok(tree) => {
                     return self
-                        .sync_model(input_name, asset, tree, lockfile_entry)
+                        .sync_model(input_name, asset, tree, lockfile_entry, lockfile)
                         .await;
                 }
                 Err(err) => warn!(
@@ -117,6 +149,7 @@ impl Cloud {
         Ok(Synced {
             asset_ref: AssetRef::Cloud(lockfile_entry.asset_id),
             lockfile_entry: Some(lockfile_entry),
+            images: Vec::new(),
         })
     }
 
@@ -150,14 +183,16 @@ impl Cloud {
         }
     }
 
-    /// Writes the tree of an FBX model, uploading the FBX first if it has new
-    /// meshes, which take the ids of those Roblox made of the upload.
+    /// Writes the tree of an FBX model. Each new image is uploaded, and the
+    /// FBX too if it has new meshes, which take the ids of those Roblox made
+    /// of the upload.
     async fn sync_model(
         &self,
         input_name: &str,
         asset: &Asset,
         mut tree: rbx_fbx::Tree,
         lockfile_entry: Option<&LockfileEntry>,
+        lockfile: &Lockfile,
     ) -> anyhow::Result<Synced> {
         let new = model::keep_unchanged(&mut tree);
         if new.is_empty() {
@@ -171,24 +206,129 @@ impl Cloud {
                     .write_model(input_name, &asset.path, &tree, Vec::new())
                     .await?,
                 lockfile_entry: None,
+                images: Vec::new(),
             });
         }
 
-        let meshes = model::new_meshes(&tree, &new, &asset.data)
-            .with_context(|| format!("{} can't be synced to the cloud", asset.path))?;
-        let lockfile_entry = self.upload(input_name, asset, lockfile_entry).await?;
-        self.apply_roblox_model(input_name, asset, tree, &meshes, lockfile_entry.clone())
-            .await
-            .map_err(|err| {
-                err.context(Uploaded {
-                    hash: asset.hash,
-                    lockfile_entry,
-                })
-            })
+        let cannot = || format!("{} can't be synced to the cloud", asset.path);
+        let images = model::new_images(&tree, &new).with_context(cannot)?;
+        let meshes = model::new_meshes(&tree, &new, &asset.data).with_context(cannot)?;
+        let new_files = NewFiles {
+            tree,
+            images,
+            meshes,
+        };
+
+        let mut kept = Kept::default();
+        let synced = self
+            .sync_new_files(
+                input_name,
+                asset,
+                new_files,
+                lockfile_entry,
+                lockfile,
+                &mut kept,
+            )
+            .await;
+        match synced {
+            Ok(asset_ref) => Ok(Synced {
+                asset_ref,
+                lockfile_entry: kept.model,
+                images: kept.images,
+            }),
+            Err(err) => {
+                let mut entries = kept.images;
+                entries.extend(kept.model.map(|entry| (asset.hash, entry)));
+                if entries.is_empty() {
+                    Err(err)
+                } else {
+                    Err(err.context(Uploaded { entries }))
+                }
+            }
+        }
+    }
+
+    /// Uploads the new images and, if there are new meshes, the FBX, and
+    /// writes the model. What's uploaded or found in the lockfile is put in
+    /// `kept` as soon as it is, for an error that comes after.
+    async fn sync_new_files(
+        &self,
+        input_name: &str,
+        asset: &Asset,
+        new_files: NewFiles,
+        lockfile_entry: Option<&LockfileEntry>,
+        lockfile: &Lockfile,
+        kept: &mut Kept,
+    ) -> anyhow::Result<AssetRef> {
+        let NewFiles {
+            mut tree,
+            images,
+            meshes,
+        } = new_files;
+
+        let ids = self
+            .upload_images(input_name, &tree, &images, lockfile, &mut kept.images)
+            .await?;
+        model::apply_image_ids(&mut tree, &images, &ids)?;
+
+        if meshes.is_empty() {
+            debug!("{}: it has no new meshes, so it isn't uploaded", asset.path);
+            return self
+                .folders()?
+                .write_model(input_name, &asset.path, &tree, Vec::new())
+                .await;
+        }
+
+        let entry = self.upload(input_name, asset, lockfile_entry).await?;
+        kept.model = Some(entry.clone());
+        let (asset_ref, entry) = self
+            .apply_roblox_model(input_name, asset, tree, &meshes, entry)
+            .await?;
+        kept.model = Some(entry);
+        Ok(asset_ref)
+    }
+
+    /// Uploads each of the images, one upload for the images that have the
+    /// same bytes, unless the lockfile has one, and gives the id of each by
+    /// its hash. Each id's entry is put in `entries`.
+    async fn upload_images(
+        &self,
+        input_name: &str,
+        tree: &rbx_fbx::Tree,
+        images: &[model::NewImage],
+        lockfile: &Lockfile,
+        entries: &mut Vec<(Hash, LockfileEntry)>,
+    ) -> anyhow::Result<HashMap<Hash, u64>> {
+        let mut ids = HashMap::new();
+        for image in images {
+            if ids.contains_key(&image.hash) {
+                continue;
+            }
+            let entry = match lockfile.get(input_name, &image.hash) {
+                Some(entry) => entry.clone(),
+                None => {
+                    let bytes = tree.files()[image.file].bytes.clone();
+                    let mut asset =
+                        Asset::new(RelativePathBuf::from(&image.name), Bytes::from(bytes))?;
+                    if self.bleed.get(input_name).copied().unwrap_or(true) {
+                        asset = tokio::task::spawn_blocking(move || {
+                            asset.bleed_alpha().map(|()| asset)
+                        })
+                        .await?
+                        .with_context(|| format!("Failed to process the image {}", image.name))?;
+                    }
+                    self.upload(input_name, &asset, None).await?
+                }
+            };
+            ids.insert(image.hash, entry.asset_id);
+            entries.push((image.hash, entry));
+        }
+        Ok(ids)
     }
 
     /// Gives the new meshes those Roblox made of the uploaded FBX, from the
-    /// lockfile or else Roblox's model of it, and writes the tree.
+    /// lockfile or else Roblox's model of it, and writes the tree. Returns the
+    /// lockfile's entry of the FBX with what Roblox made of its parts.
     async fn apply_roblox_model(
         &self,
         input_name: &str,
@@ -196,7 +336,7 @@ impl Cloud {
         mut tree: rbx_fbx::Tree,
         meshes: &[model::NewMesh],
         mut lockfile_entry: LockfileEntry,
-    ) -> anyhow::Result<Synced> {
+    ) -> anyhow::Result<(AssetRef, LockfileEntry)> {
         let folders = self.folders()?;
 
         if !model::has_every_part(meshes, &lockfile_entry.parts) {
@@ -228,10 +368,7 @@ impl Cloud {
         let asset_ref = folders
             .write_model(input_name, &asset.path, &tree, Vec::new())
             .await?;
-        Ok(Synced {
-            asset_ref,
-            lockfile_entry: Some(lockfile_entry),
-        })
+        Ok((asset_ref, lockfile_entry))
     }
 }
 

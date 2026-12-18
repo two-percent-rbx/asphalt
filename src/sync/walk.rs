@@ -7,7 +7,7 @@ use crate::{
     lockfile::Lockfile,
     model,
     sync::{
-        TargetBackend,
+        TargetBackend, TargetSynced,
         backend::{Uploaded, local::build_model},
     },
 };
@@ -128,13 +128,12 @@ pub async fn walk(params: Params, config: &Config, tx: &UnboundedSender<super::E
 
                 if let Err(e) = process_entry(state.clone(), &path, &tx).await {
                     warn!("Failed to process file {}: {e:?}", path.display());
-                    let uploaded = e.downcast_ref::<Uploaded>().map(|uploaded| {
-                        (
-                            state.input_name.clone(),
-                            uploaded.hash,
-                            uploaded.lockfile_entry.clone(),
-                        )
-                    });
+                    let uploaded = e
+                        .downcast_ref::<Uploaded>()
+                        .into_iter()
+                        .flat_map(|uploaded| &uploaded.entries)
+                        .map(|(hash, entry)| (state.input_name.clone(), *hash, entry.clone()))
+                        .collect();
                     tx.send(super::Event::Failed {
                         path: path.clone(),
                         uploaded,
@@ -235,8 +234,10 @@ async fn process_entry(
     let is_local = matches!(state.params.target, SyncTarget::Local { .. });
     let is_dry_run = matches!(state.params.target, SyncTarget::Cloud { dry_run: true });
 
-    // A tree whose files are all unchanged isn't uploaded, so it isn't new.
-    let mut is_unchanged_tree = false;
+    // Whether a tree would upload anything, which it wouldn't if each of its
+    // files is unchanged, or the new images are in the lockfile and it has no
+    // new meshes. None if it isn't built as a tree.
+    let mut is_tree_uploaded = None;
     if is_dry_run && asset.is_fbx_model() {
         let uploaded = match lockfile_entry {
             None => "would be uploaded, and what Roblox makes of it downloaded".to_string(),
@@ -253,12 +254,44 @@ async fn process_entry(
             Ok(tree) => {
                 let new = model::new_files(&tree);
                 if new.is_empty() {
-                    is_unchanged_tree = true;
+                    is_tree_uploaded = Some(false);
                     "wouldn't be uploaded, as each of its files is unchanged".to_string()
                 } else {
-                    model::new_meshes(&tree, &new, &asset.data)
-                        .with_context(|| format!("{} can't be synced to the cloud", asset.path))?;
-                    uploaded
+                    let cannot = || format!("{} can't be synced to the cloud", asset.path);
+                    let meshes =
+                        model::new_meshes(&tree, &new, &asset.data).with_context(cannot)?;
+                    let images = model::new_images(&tree, &new).with_context(cannot)?;
+                    let mut is_image_uploaded = false;
+                    let mut listed = HashSet::new();
+                    for image in &images {
+                        if !listed.insert(image.hash) {
+                            continue;
+                        }
+                        match state
+                            .params
+                            .existing_lockfile
+                            .get(&state.input_name, &image.hash)
+                        {
+                            Some(entry) => info!(
+                                "Dry run: image {} of model {} is uploaded as {}",
+                                image.name, asset.path, entry.asset_id
+                            ),
+                            None => {
+                                is_image_uploaded = true;
+                                info!(
+                                    "Dry run: image {} of model {} would be uploaded",
+                                    image.name, asset.path
+                                );
+                            }
+                        }
+                    }
+                    is_tree_uploaded =
+                        Some(is_image_uploaded || (!meshes.is_empty() && lockfile_entry.is_none()));
+                    if meshes.is_empty() {
+                        "wouldn't be uploaded, as it has no new meshes".to_string()
+                    } else {
+                        uploaded
+                    }
                 }
             }
             Err(_) => uploaded,
@@ -291,6 +324,7 @@ async fn process_entry(
                     asset_ref: lockfile_entry.map(Into::into),
                     hash: asset.hash,
                     lockfile_entry: None,
+                    images: Vec::new(),
                 };
                 tx.send(event).unwrap();
 
@@ -307,7 +341,7 @@ async fn process_entry(
         SyncTarget::Debug | SyncTarget::Local { .. }
     );
     let is_new =
-        always_target || (lockfile_entry.is_none() && !is_instance_model && !is_unchanged_tree);
+        always_target || is_tree_uploaded.unwrap_or(lockfile_entry.is_none() && !is_instance_model);
 
     if is_new {
         let font_db = state.params.font_db.clone();
@@ -322,13 +356,18 @@ async fn process_entry(
         .context("Failed to process asset")?;
     }
 
-    let (asset_ref, new_lockfile_entry) = match state.params.backend {
+    let synced = match state.params.backend {
         Some(ref backend) => {
             backend
-                .sync(&state.input_name, &asset, lockfile_entry)
+                .sync(
+                    &state.input_name,
+                    &asset,
+                    lockfile_entry,
+                    &state.params.existing_lockfile,
+                )
                 .await?
         }
-        None => (lockfile_entry.map(Into::into), None),
+        None => TargetSynced::of(lockfile_entry.map(Into::into)),
     };
 
     let event = super::Event::Finished {
@@ -337,8 +376,9 @@ async fn process_entry(
         path: path.into(),
         rel_path: asset.path.clone(),
         hash: asset.hash,
-        asset_ref,
-        lockfile_entry: new_lockfile_entry,
+        asset_ref: synced.asset_ref,
+        lockfile_entry: synced.lockfile_entry,
+        images: synced.images,
     };
     tx.send(event).unwrap();
 

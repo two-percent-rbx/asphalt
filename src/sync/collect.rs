@@ -67,6 +67,7 @@ pub async fn collect_events(
                 hash,
                 asset_ref,
                 lockfile_entry,
+                images,
             } => {
                 seen_paths.insert(path.clone());
 
@@ -114,6 +115,9 @@ pub async fn collect_events(
                             if let Some(entry) = lockfile_entry {
                                 new_lockfile.insert(&input_name, &hash, entry);
                             }
+                            for (image_hash, entry) in images {
+                                new_lockfile.insert(&input_name, &image_hash, entry);
+                            }
                         }
                         progress.synced += 1;
 
@@ -129,11 +133,11 @@ pub async fn collect_events(
                 progress.in_flight.remove(&path);
             }
             super::Event::Failed { path, uploaded } => {
-                if let Some((input_name, hash, entry)) = uploaded {
-                    new_lockfile.insert(&input_name, &hash, entry);
-                    if target.write_on_sync() {
-                        new_lockfile.write_to(base_dir).await?;
-                    }
+                for (input_name, hash, entry) in &uploaded {
+                    new_lockfile.insert(input_name, hash, entry.clone());
+                }
+                if !uploaded.is_empty() && target.write_on_sync() {
+                    new_lockfile.write_to(base_dir).await?;
                 }
                 progress.failed += 1;
                 progress.in_flight.remove(&path);
