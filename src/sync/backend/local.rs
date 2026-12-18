@@ -124,17 +124,30 @@ impl Local {
                 tree.set_content(instance, &property, &format!("rbxasset://{}", written.uri));
                 content_files.push(written.file);
             }
-        } else if let Some(entry) = lockfile_entry
-            && let Ok(meshes) = model::new_meshes(&tree, &new)
-            && model::has_every_part(&meshes, &entry.parts)
-        {
-            model::apply_roblox_parts(&mut tree, &meshes, &entry.parts)?;
         } else if !new.is_empty() {
-            warn!(
-                "{} is left out of the generated code: Studio's content folder wasn't found for its new files, and the lockfile doesn't have what Roblox made of them",
-                asset.path
-            );
-            return Ok(None);
+            let left_out = "is left out of the generated code: Studio's content folder wasn't found for its new files";
+            let meshes = match model::new_meshes(&tree, &new) {
+                Ok(meshes) => meshes,
+                Err(err) => {
+                    warn!(
+                        "{} {left_out}, and they can't take what Roblox made of them: {err:#}",
+                        asset.path
+                    );
+                    return Ok(None);
+                }
+            };
+            match lockfile_entry {
+                Some(entry) if model::has_every_part(&meshes, &entry.parts) => {
+                    model::apply_roblox_parts(&mut tree, &meshes, &entry.parts)?;
+                }
+                _ => {
+                    warn!(
+                        "{} {left_out}, and the lockfile doesn't have what Roblox made of them",
+                        asset.path
+                    );
+                    return Ok(None);
+                }
+            }
         }
 
         Ok(Some(

@@ -65,7 +65,7 @@ pub struct Asset {
     /// Whether it's written as an instance by both `sync local` and `sync cloud`, and never uploaded
     pub is_instance_model: bool,
     /// For an FBX model, the files it names beside it, by name, which rbx-fbx
-    /// reads its images from
+    /// reads its images from. Set by [`Asset::set_beside`].
     pub beside: BTreeMap<String, Vec<u8>>,
 }
 
@@ -120,6 +120,23 @@ impl Asset {
             is_instance_model: false,
             beside: BTreeMap::new(),
         })
+    }
+
+    /// Gives an FBX model the files it names beside it, by name, which its hash
+    /// then covers, so a changed image is a changed model.
+    pub fn set_beside(&mut self, beside: BTreeMap<String, Vec<u8>>) {
+        if !beside.is_empty() {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(&self.data);
+            for (name, bytes) in &beside {
+                hasher.update(&(name.len() as u64).to_le_bytes());
+                hasher.update(name.as_bytes());
+                hasher.update(&(bytes.len() as u64).to_le_bytes());
+                hasher.update(bytes);
+            }
+            self.hash = Hash::from(hasher.finalize());
+        }
+        self.beside = beside;
     }
 
     /// Marks the asset as an instance model, which is written to the folder
@@ -324,5 +341,29 @@ impl From<WebAsset> for AssetRef {
 impl From<&LockfileEntry> for AssetRef {
     fn from(value: &LockfileEntry) -> Self {
         AssetRef::Cloud(value.asset_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_files_beside_an_fbx_are_in_its_hash() {
+        let fbx = include_bytes!("../tests/assets/fbx/rigged_watch.fbx");
+        let asset = || Asset::new("models/watch.fbx".into(), Bytes::from_static(fbx)).unwrap();
+
+        let mut alone = asset();
+        let hash = alone.hash;
+        alone.set_beside(BTreeMap::new());
+        assert_eq!(alone.hash, hash);
+
+        let mut with_image = asset();
+        with_image.set_beside(BTreeMap::from([("a.png".to_string(), b"one".to_vec())]));
+        assert_ne!(with_image.hash, hash);
+
+        let mut with_other = asset();
+        with_other.set_beside(BTreeMap::from([("a.png".to_string(), b"two".to_vec())]));
+        assert_ne!(with_other.hash, with_image.hash);
     }
 }

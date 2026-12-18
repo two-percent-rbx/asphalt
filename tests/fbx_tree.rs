@@ -58,10 +58,16 @@ fn image(red: u8) -> Vec<u8> {
 struct Gear {
     dom: WeakDom,
     parts: Vec<(&'static str, u64)>,
+    /// What each part's mesh URI starts with, before its id
+    scheme: &'static str,
 }
 
 impl Gear {
     fn new(parts: &[(&'static str, u64)]) -> Self {
+        Self::with_scheme(parts, "rbxassetid://")
+    }
+
+    fn with_scheme(parts: &[(&'static str, u64)], scheme: &'static str) -> Self {
         let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
         let root = dom.insert(
             dom.root_ref(),
@@ -81,10 +87,7 @@ impl Gear {
                     .with_name(*name)
                     .with_property("Size", Vector3::new(1.0, 1.0, 0.5))
                     .with_property("InitialSize", Vector3::new(1.0, 1.0, 0.5))
-                    .with_property(
-                        "MeshContent",
-                        Content::from_uri(format!("rbxassetid://{id}")),
-                    ),
+                    .with_property("MeshContent", Content::from_uri(format!("{scheme}{id}"))),
             );
         }
         let wall = dom.insert(root, InstanceBuilder::new("Part").with_name("Wall"));
@@ -97,6 +100,7 @@ impl Gear {
         Self {
             dom,
             parts: parts.to_vec(),
+            scheme,
         }
     }
 
@@ -114,7 +118,7 @@ impl Gear {
         let mut assets = rbx_fbx::Assets::new();
         for (_, id) in &self.parts {
             assets.0.insert(
-                rbx_fbx::AssetKey::Uri(format!("rbxassetid://{id}")),
+                rbx_fbx::AssetKey::Uri(format!("{}{id}", self.scheme)),
                 triangle(*id as f32),
             );
         }
@@ -421,6 +425,129 @@ fn cloud_refuses_a_new_image_before_uploading() {
     project.write_config(config());
     let gear = Gear::new(&[("Blade", 5)]);
     add_gear(&project, &with_new_image(&gear.fbx()));
+
+    cloud_sync(&project)
+        .failure()
+        .stderr(contains("has a new image for TextureContent"))
+        .stderr(contains("Uploading").not());
+}
+
+/// The FBX with its image's bytes taken out, as Blender exports it without
+/// Embed Textures: the `Video`'s `Content` node, renamed to a name as long, is
+/// no longer read. Its file is then named beside the FBX.
+fn without_embedded_image(fbx: &[u8]) -> Vec<u8> {
+    let content = b"\x07ContentR";
+    let found: Vec<usize> = fbx
+        .windows(content.len())
+        .enumerate()
+        .filter(|(_, window)| window == content)
+        .map(|(at, _)| at)
+        .collect();
+    assert_eq!(found.len(), 1);
+    let mut fbx = fbx.to_vec();
+    fbx[found[0] + 7] = b'x';
+    fbx
+}
+
+#[test]
+fn cloud_uploads_a_mesh_kept_from_the_content_folder() {
+    let project = Project::new();
+    project.write_config(config());
+    let gear = Gear::with_scheme(&[("Blade", 5)], "rbxasset://.asphalt-gear-0123abcd/");
+    add_gear(&project, &gear.fbx());
+
+    cloud_sync(&project)
+        .success()
+        .stderr(contains("Uploading models/gear.fbx"));
+    let dom = read_model(&model_file(&project));
+    let uri = uri(&dom, "Blade", "MeshContent");
+    assert!(uri.starts_with("rbxassetid://"), "{uri}");
+}
+
+#[test]
+fn local_rewrites_a_mesh_kept_from_the_content_folder() {
+    let project = Project::new();
+    project.write_config(config());
+    let gear = Gear::with_scheme(&[("Blade", 5)], "rbxasset://.asphalt-gear-0123abcd/");
+    add_gear(&project, &gear.fbx());
+
+    project.run().args(["sync", "local"]).assert().success();
+    let content = content_folder(&project).unwrap();
+    let content_name = content.file_name().unwrap().to_string_lossy().to_string();
+    let dom = read_model(&model_file(&project));
+    let uri = uri(&dom, "Blade", "MeshContent");
+    let file = uri
+        .strip_prefix(&format!("rbxasset://{content_name}/"))
+        .unwrap_or_else(|| panic!("Blade reads {uri}"));
+    assert!(content_files(&project).contains(&file.to_string()));
+}
+
+#[test]
+fn dry_run_refuses_new_meshes_it_cannot_tell_apart() {
+    let project = Project::new();
+    project.write_config(config());
+    let gear = Gear::new(&[("Blade", 5), ("Blade", 6)]);
+    add_gear(&project, &with_new_meshes(&gear.fbx(), 2));
+
+    project
+        .run()
+        .args(["sync", "cloud", "--dry-run"])
+        .assert()
+        .failure()
+        .stderr(contains("models/gear.fbx can't be synced to the cloud"))
+        .stderr(contains("named Blade"));
+}
+
+#[test]
+fn local_without_the_content_folder_says_why_new_meshes_are_left_out() {
+    let project = Project::new();
+    project.write_config(config());
+    let gear = Gear::new(&[("Blade", 5), ("Blade", 6)]);
+    add_gear(&project, &with_new_meshes(&gear.fbx(), 2));
+
+    project
+        .run()
+        .env(
+            "ASPHALT_CONTENT_PATH",
+            project.content.path().join("missing"),
+        )
+        .args(["sync", "local"])
+        .assert()
+        .success()
+        .stderr(contains("models/gear.fbx is left out"))
+        .stderr(contains("named Blade"));
+    model_file(&project).assert(predicates::path::missing());
+}
+
+#[test]
+fn an_image_in_the_fbm_folder_is_read_with_the_fbx_and_not_synced_alone() {
+    let project = Project::new();
+    project.write_config(config());
+    let gear = Gear::new(&[("Blade", 5)]);
+    let fbx = without_embedded_image(&gear.fbx());
+    let [name] = &rbx_fbx::fbx_files_needed(&fbx).unwrap()[..] else {
+        panic!("the FBX names one image beside it");
+    };
+    add_gear(&project, &fbx);
+    let beside = project.dir.child("input/models/gear.fbm").child(name);
+    beside.write_binary(&image(99)).unwrap();
+
+    project.run().args(["sync", "local"]).assert().success();
+
+    let content = content_folder(&project).unwrap();
+    let content_name = content.file_name().unwrap().to_string_lossy().to_string();
+    let dom = read_model(&model_file(&project));
+    let uri = uri(&dom, "Sign", "TextureContent");
+    let file = uri
+        .strip_prefix(&format!("rbxasset://{content_name}/"))
+        .unwrap_or_else(|| panic!("Sign reads {uri}"));
+    assert_eq!(fs::read(content.join(file)).unwrap(), image(99));
+    assert_eq!(content_files(&project), vec![file.to_string()]);
+    project
+        .dir
+        .child("output/assets/init.luau")
+        .assert(contains("gear.fbm").not())
+        .assert(contains(name.as_str()).not());
 
     cloud_sync(&project)
         .failure()

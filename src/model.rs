@@ -2,7 +2,6 @@
 //! made of the same FBX when it was uploaded.
 
 use anyhow::{Context, bail};
-use fs_err::tokio as fs;
 use log::warn;
 use rbx_dom_weak::{
     WeakDom,
@@ -12,7 +11,7 @@ use rbx_fbx::{Tree, TreeFile};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
 };
 
 /// What Roblox made of one part of an uploaded FBX model.
@@ -29,7 +28,7 @@ pub struct RobloxPart {
 pub type RobloxParts = BTreeMap<String, RobloxPart>;
 
 /// Reads the instance tree of an FBX, its one root named `name`. `beside`
-/// holds the files [`files_beside`] read. An FBX rbx-fbx didn't export, such
+/// holds the files [`paths_beside`] finds, by name. An FBX rbx-fbx didn't export, such
 /// as a rigged model from Blender, is built as rbx-fbx builds a model of it.
 pub fn build(fbx: &[u8], beside: &BTreeMap<String, Vec<u8>>, name: &str) -> anyhow::Result<Tree> {
     let mut tree = rbx_fbx::fbx_to_tree(fbx, beside, name)?;
@@ -53,56 +52,56 @@ pub fn build(fbx: &[u8], beside: &BTreeMap<String, Vec<u8>>, name: &str) -> anyh
     Ok(tree)
 }
 
-/// Reads the files an FBX names beside it, by name, from its folder or the
-/// `<name>.fbm` folder Blender copies images into. A file that isn't there is
-/// warned of and left out, and so is one that isn't a plain path under the
-/// folder. An FBX that can't be read names none.
-pub async fn files_beside(fbx_path: &Path, fbx: &[u8]) -> BTreeMap<String, Vec<u8>> {
-    let mut files = BTreeMap::new();
-    let Ok(names) = rbx_fbx::fbx_files_needed(fbx) else {
-        return files;
-    };
-    let folder = fbx_path.parent().unwrap_or(Path::new(""));
-    let stem = fbx_path
-        .file_stem()
-        .map(|stem| stem.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    for name in names {
-        let relative = Path::new(&name);
-        if !relative
-            .components()
-            .all(|component| matches!(component, Component::Normal(_)))
-        {
-            warn!(
-                "{} names the file {name:?} beside it, which isn't a path under its folder, so it isn't read",
-                fbx_path.display()
-            );
-            continue;
-        }
-        let beside = folder.join(relative);
-        let copied = folder.join(format!("{stem}.fbm")).join(relative);
-        let path = if !beside.is_file() && copied.is_file() {
-            copied
-        } else {
-            beside
-        };
-        match fs::read(&path).await {
-            Ok(bytes) => {
-                files.insert(name, bytes);
-            }
-            Err(_) => warn!(
-                "{} names {}, which isn't there",
-                fbx_path.display(),
-                path.display()
-            ),
-        }
+/// Where a file an FBX names beside it is: beside the FBX, or else in the
+/// `<stem>.fbm` folder Blender copies images into. None for a name that isn't
+/// a plain path under the FBX's folder, or a file in neither place.
+pub fn beside_path(fbx_path: &Path, name: &str) -> Option<PathBuf> {
+    let relative = Path::new(name);
+    let is_plain = relative
+        .components()
+        .all(|component| matches!(component, Component::Normal(_)));
+    if !is_plain || name.is_empty() {
+        return None;
     }
-    files
+    let folder = fbx_path.parent().unwrap_or(Path::new(""));
+    let beside = folder.join(relative);
+    if beside.is_file() {
+        return Some(beside);
+    }
+    let stem = fbx_path.file_stem()?.to_string_lossy();
+    let copied = folder.join(format!("{stem}.fbm")).join(relative);
+    copied.is_file().then_some(copied)
 }
 
-/// The URI a file had, where rbx-fbx read it unchanged from that asset.
+/// The files an FBX names beside it that are there, by name, as
+/// [`beside_path`] finds them. Each that isn't is warned of. An FBX that
+/// can't be read names none.
+pub fn paths_beside(fbx_path: &Path, fbx: &[u8]) -> Vec<(String, PathBuf)> {
+    let Ok(names) = rbx_fbx::fbx_files_needed(fbx) else {
+        return Vec::new();
+    };
+    names
+        .into_iter()
+        .filter_map(|name| match beside_path(fbx_path, &name) {
+            Some(path) => Some((name, path)),
+            None => {
+                warn!(
+                    "{} names the file {name:?} beside it, which isn't beside it or in its .fbm folder",
+                    fbx_path.display()
+                );
+                None
+            }
+        })
+        .collect()
+}
+
+/// The URI a file had, where rbx-fbx read it unchanged from that asset and
+/// it's an uploaded one. A file from any other URI, such as a path in Studio's
+/// content folder that a published game doesn't have, is new.
 fn unchanged_uri(file: &TreeFile) -> Option<&str> {
-    file.previous.as_deref().filter(|_| file.is_unchanged)
+    file.previous
+        .as_deref()
+        .filter(|uri| file.is_unchanged && uri.starts_with("rbxassetid://"))
 }
 
 /// The indices in [`Tree::files`] of the files that are new: those rbx-fbx
@@ -417,6 +416,10 @@ mod tests {
     /// name and the id of its mesh, as an rbx-fbx export of it would be read:
     /// the DOM and its root.
     fn gear(name: &str, parts: &[(&str, u64)]) -> (WeakDom, Ref) {
+        gear_with_scheme(name, parts, "rbxassetid://")
+    }
+
+    fn gear_with_scheme(name: &str, parts: &[(&str, u64)], scheme: &str) -> (WeakDom, Ref) {
         let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
         let root = dom.insert(
             dom.root_ref(),
@@ -436,10 +439,7 @@ mod tests {
                     .with_name(*part)
                     .with_property("Size", Vector3::new(1.0, 1.0, 0.5))
                     .with_property("InitialSize", Vector3::new(1.0, 1.0, 0.5))
-                    .with_property(
-                        "MeshContent",
-                        Content::from_uri(format!("rbxassetid://{id}")),
-                    ),
+                    .with_property("MeshContent", Content::from_uri(format!("{scheme}{id}"))),
             );
         }
         (dom, root)
@@ -448,10 +448,19 @@ mod tests {
     /// The FBX rbx-fbx exports of the tree, each id's mesh a triangle of its
     /// own.
     fn export(dom: &WeakDom, root: Ref, parts: &[(&str, u64)]) -> Vec<u8> {
+        export_with_scheme(dom, root, parts, "rbxassetid://")
+    }
+
+    fn export_with_scheme(
+        dom: &WeakDom,
+        root: Ref,
+        parts: &[(&str, u64)],
+        scheme: &str,
+    ) -> Vec<u8> {
         let mut assets = rbx_fbx::Assets::new();
         for (_, id) in parts {
             assets.0.insert(
-                rbx_fbx::AssetKey::Uri(format!("rbxassetid://{id}")),
+                rbx_fbx::AssetKey::Uri(format!("{scheme}{id}")),
                 triangle(*id as f32),
             );
         }
@@ -737,5 +746,88 @@ mod tests {
         let tree = build(&export(&dom, root, &parts), &BTreeMap::new(), "sword").unwrap();
         let root = tree.dom().get_by_ref(tree.roots()[0]).unwrap();
         assert_eq!(root.name, "sword");
+    }
+
+    #[test]
+    fn only_an_uploaded_mesh_is_kept() {
+        let parts = [("Blade", 5)];
+        let scheme = "rbxasset://.asphalt-gear-0123abcd/";
+        let (dom, root) = gear_with_scheme("gear", &parts, scheme);
+        let fbx = export_with_scheme(&dom, root, &parts, scheme);
+        let mut tree = build(&fbx, &BTreeMap::new(), "gear").unwrap();
+        assert!(tree.files()[0].is_unchanged);
+        assert_eq!(keep_unchanged(&mut tree), vec![0]);
+    }
+
+    #[test]
+    fn a_file_beside_the_fbx_comes_before_its_fbm_folder() {
+        let folder = assert_fs::TempDir::new().unwrap();
+        let fbx = folder.path().join("gear.fbx");
+        let fbm = folder.path().join("gear.fbm");
+        std::fs::create_dir_all(&fbm).unwrap();
+        std::fs::write(fbm.join("a.png"), b"copied").unwrap();
+        std::fs::write(fbm.join("b.png"), b"copied").unwrap();
+        std::fs::write(folder.path().join("a.png"), b"beside").unwrap();
+
+        assert_eq!(
+            beside_path(&fbx, "a.png"),
+            Some(folder.path().join("a.png"))
+        );
+        assert_eq!(beside_path(&fbx, "b.png"), Some(fbm.join("b.png")));
+        assert_eq!(beside_path(&fbx, "c.png"), None);
+        assert_eq!(beside_path(&fbx, ""), None);
+        assert_eq!(beside_path(&fbx, "../a.png"), None);
+        assert_eq!(beside_path(&fbx, "gear.fbm/../a.png"), None);
+        let outside = folder.path().join("a.png");
+        assert_eq!(beside_path(&fbx, &outside.to_string_lossy()), None);
+    }
+
+    #[test]
+    fn finds_an_image_the_fbx_does_not_embed() {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.insert(
+            dom.root_ref(),
+            InstanceBuilder::new("Model").with_name("signs"),
+        );
+        let wall = dom.insert(root, InstanceBuilder::new("Part").with_name("Wall"));
+        dom.insert(
+            wall,
+            InstanceBuilder::new("Decal")
+                .with_name("Sign")
+                .with_property("TextureContent", Content::from_uri("rbxassetid://40")),
+        );
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(1, 1, image::Rgba([40, 0, 0, 255]))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let mut assets = rbx_fbx::Assets::new();
+        assets.0.insert(
+            rbx_fbx::AssetKey::Uri("rbxassetid://40".into()),
+            png.into_inner(),
+        );
+        let mut fbx = rbx_fbx::tree_to_fbx(&dom, &[root], &assets).unwrap();
+        // The image's Content node, renamed to a name as long, isn't read, as
+        // Blender's export without Embed Textures leaves it.
+        let content = b"\x07ContentR";
+        let at = fbx
+            .windows(content.len())
+            .position(|window| window == content)
+            .unwrap();
+        fbx[at + 7] = b'x';
+
+        let folder = assert_fs::TempDir::new().unwrap();
+        let path = folder.path().join("signs.fbx");
+        assert!(paths_beside(&path, &fbx).is_empty());
+        let names = rbx_fbx::fbx_files_needed(&fbx).unwrap();
+        let [name] = &names[..] else {
+            panic!("{names:?} isn't one image");
+        };
+        let fbm = folder.path().join("signs.fbm");
+        std::fs::create_dir_all(&fbm).unwrap();
+        std::fs::write(fbm.join(name), b"image").unwrap();
+        assert_eq!(
+            paths_beside(&path, &fbx),
+            vec![(name.clone(), fbm.join(name))]
+        );
     }
 }
