@@ -1176,19 +1176,20 @@ fn local_folder_cannot_overlap_the_input() {
         .stderr(contains("Bad folder module"));
 }
 
+struct KillOnDrop(std::process::Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 #[test]
 fn local_watch_syncs_again_on_change() {
     let project = Project::new();
     project.write_config(local_config());
     project.add_file_at("input/animations/prime.fbx", "fbx/prime.fbx");
-
-    struct KillOnDrop(std::process::Child);
-    impl Drop for KillOnDrop {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
 
     let _child = KillOnDrop(
         std::process::Command::new(assert_cmd::cargo::cargo_bin!())
@@ -1716,6 +1717,118 @@ fn local_does_not_write_content_through_a_link() {
         .failure()
         .stderr(contains("isn't the path of a file"));
     assert!(outside.path().join("victim.png").exists());
+}
+
+#[test]
+fn local_writes_and_cleans_every_studio() {
+    let project = Project::new();
+    project.write_config(local_config());
+    project.add_file_at("input/images/keep.png", "test1.png");
+    let removed = project.add_file_at("input/images/gone.png", "test2.jpg");
+    let studios = ["old", "new"].map(|name| project.content.path().join(name));
+    let sync = || {
+        project
+            .run()
+            .env(
+                "ASPHALT_CONTENT_PATH",
+                std::env::join_paths(&studios).unwrap(),
+            )
+            .args(["sync", "local"])
+            .assert()
+            .success()
+    };
+    for studio in &studios {
+        fs::create_dir(studio).unwrap();
+    }
+
+    sync();
+    assert_eq!(studios.each_ref().map(|studio| pngs(studio)), [2, 2]);
+
+    fs::remove_file(removed.path()).unwrap();
+    sync();
+    assert_eq!(studios.each_ref().map(|studio| pngs(studio)), [1, 1]);
+}
+
+#[test]
+fn local_leaves_out_a_studio_it_cannot_write_to() {
+    let project = Project::new();
+    project.write_config(local_config());
+    project.add_file_at("input/images/icon.png", "test1.png");
+    project.run().args(["sync", "local"]).assert().success();
+    let name = content_folder(&project).file_name().unwrap().to_owned();
+
+    let studios = ["blocked", "open"].map(|name| project.content.path().join(name));
+    for studio in &studios {
+        fs::create_dir(studio).unwrap();
+    }
+    fs::write(studios[0].join(&name), "a file where the folder goes").unwrap();
+
+    project
+        .run()
+        .env(
+            "ASPHALT_CONTENT_PATH",
+            std::env::join_paths(&studios).unwrap(),
+        )
+        .args(["sync", "local"])
+        .assert()
+        .success()
+        .stderr(contains("Assets won't load in the Studio that reads"));
+    assert_eq!(pngs(&studios[1]), 1);
+}
+
+#[test]
+fn local_watch_writes_to_a_studio_installed_later() {
+    let project = Project::new();
+    project.write_config(local_config());
+    project.add_file_at("input/images/icon.png", "test1.png");
+    let studios = ["old", "new"].map(|name| project.content.path().join(name));
+    fs::create_dir(&studios[0]).unwrap();
+
+    let _child = KillOnDrop(
+        std::process::Command::new(assert_cmd::cargo::cargo_bin!())
+            .args(["sync", "local", "--watch"])
+            .current_dir(project.dir.path())
+            .env("ASPHALT_TEST", "true")
+            .env(
+                "ASPHALT_CONTENT_PATH",
+                std::env::join_paths(&studios).unwrap(),
+            )
+            .env_remove("ASPHALT_API_KEY")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let wait_for_png = |studio: &std::path::Path| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while pngs(studio) != 1 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Timed out waiting for {}",
+                studio.display()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    };
+    wait_for_png(&studios[0]);
+
+    // An update into a new version folder
+    fs::create_dir(&studios[1]).unwrap();
+    wait_for_png(&studios[1]);
+
+    // An update that replaces Studio in place
+    fs::remove_dir_all(&studios[1]).unwrap();
+    fs::create_dir(&studios[1]).unwrap();
+    wait_for_png(&studios[1]);
+}
+
+/// How many images are in the project's folder in a content folder.
+fn pngs(content: &std::path::Path) -> usize {
+    walkdir::WalkDir::new(content)
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "png"))
+        .count()
 }
 
 #[test]

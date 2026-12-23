@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 use tokio::sync::Mutex;
 use walkdir::WalkDir;
@@ -47,11 +48,11 @@ struct RawManifest {
 /// built with rbx-fbx, its meshes written to the content folder.
 pub struct Local {
     folders: InstanceFolders,
-    content: Option<ContentFolder>,
+    content: Option<Arc<ContentFolder>>,
 }
 
 impl Local {
-    pub async fn new(config: &Config, content: Option<ContentFolder>) -> anyhow::Result<Self> {
+    pub async fn new(config: &Config, content: Option<Arc<ContentFolder>>) -> anyhow::Result<Self> {
         let folders = InstanceFolders::new(config)?;
         for input_name in config.inputs.keys() {
             folders.claim(input_name).await?;
