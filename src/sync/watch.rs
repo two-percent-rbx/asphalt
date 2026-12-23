@@ -2,6 +2,7 @@ use crate::{
     cli::SyncArgs,
     config::{self, Config},
     lockfile,
+    sync::backend::content::Installs,
 };
 use anyhow::bail;
 use indicatif::MultiProgress;
@@ -15,10 +16,16 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-use tokio::sync::mpsc;
+use tokio::{
+    sync::mpsc,
+    time::{MissedTickBehavior, interval},
+};
+
+/// How often to look for a Studio update, whose folders aren't watched.
+const INSTALLS_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Syncs, then syncs again each time an input file, the config or the
-/// lockfile changes, until the process is stopped.
+/// lockfile changes, or Studio updates, until the process is stopped.
 pub async fn watch(args: SyncArgs, mp: MultiProgress) -> anyhow::Result<()> {
     let project_dir = std::path::absolute(&args.project)?;
 
@@ -27,6 +34,8 @@ pub async fn watch(args: SyncArgs, mp: MultiProgress) -> anyhow::Result<()> {
         let _ = tx.send(result);
     })?;
     let mut watched = BTreeMap::new();
+    let mut installs_check = interval(INSTALLS_INTERVAL);
+    installs_check.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
     loop {
         let config = Config::read_from(args.project.clone()).await.ok();
@@ -36,14 +45,26 @@ pub async fn watch(args: SyncArgs, mp: MultiProgress) -> anyhow::Result<()> {
             wanted_watches(&project_dir, config.as_ref()),
         );
 
+        let mut installs = Installs::find();
         if let Err(err) = super::sync_once(args.clone(), mp.clone()).await {
             error!("{err:?}");
         }
+        installs.note_written(&args.project);
         info!("Watching for changes");
 
         loop {
-            let Some(result) = rx.recv().await else {
-                bail!("The file watcher stopped");
+            let result = tokio::select! {
+                result = rx.recv() => match result {
+                    Some(result) => result,
+                    None => bail!("The file watcher stopped"),
+                },
+                _ = installs_check.tick() => {
+                    if installs.have_changed() {
+                        info!("Studio was updated, so its content folder is written again");
+                        break;
+                    }
+                    continue;
+                }
             };
             let events = match result {
                 Ok(DebouncedEventBatch::Events(events)) => events,

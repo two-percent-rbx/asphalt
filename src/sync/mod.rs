@@ -25,7 +25,7 @@ mod walk;
 mod watch;
 
 enum TargetBackend {
-    Cloud(backend::Cloud),
+    Cloud(Box<backend::Cloud>),
     Debug(backend::Debug),
     Local(backend::Local),
 }
@@ -108,11 +108,10 @@ async fn sync_once(args: SyncArgs, mp: MultiProgress) -> anyhow::Result<()> {
     });
 
     let content = if matches!(target, SyncTarget::Local { .. }) {
-        backend::ContentFolder::locate(&config.project_dir)?
+        backend::ContentFolder::locate(&config.project_dir)?.map(Arc::new)
     } else {
         None
     };
-    let content_path = content.as_ref().map(|content| content.path().to_path_buf());
 
     let (event_tx, event_rx) = mpsc::unbounded_channel::<Event>();
 
@@ -134,13 +133,13 @@ async fn sync_once(args: SyncArgs, mp: MultiProgress) -> anyhow::Result<()> {
                 project_dir: config.project_dir.clone(),
             };
             match &target {
-                SyncTarget::Cloud { dry_run: false } => {
-                    Some(TargetBackend::Cloud(backend::Cloud::new(params, &config)?))
-                }
+                SyncTarget::Cloud { dry_run: false } => Some(TargetBackend::Cloud(Box::new(
+                    backend::Cloud::new(params, &config)?,
+                ))),
                 SyncTarget::Cloud { dry_run: true } => None,
                 SyncTarget::Debug => Some(TargetBackend::Debug(backend::Debug::new(params).await?)),
                 SyncTarget::Local { .. } => Some(TargetBackend::Local(
-                    backend::Local::new(&config, content).await?,
+                    backend::Local::new(&config, content.clone()).await?,
                 )),
             }
         },
@@ -201,7 +200,7 @@ async fn sync_once(args: SyncArgs, mp: MultiProgress) -> anyhow::Result<()> {
     clean_local_folders(
         &config,
         &folder_modules,
-        content_path.as_deref(),
+        content.as_deref(),
         &results.input_sources,
         results.any_failed,
     )
@@ -270,7 +269,7 @@ async fn sync_once(args: SyncArgs, mp: MultiProgress) -> anyhow::Result<()> {
 async fn clean_local_folders(
     config: &Config,
     folder_modules: &HashSet<&str>,
-    content_path: Option<&std::path::Path>,
+    content: Option<&backend::ContentFolder>,
     input_sources: &HashMap<String, codegen::NodeSource>,
     any_failed: bool,
 ) -> anyhow::Result<()> {
@@ -317,8 +316,8 @@ async fn clean_local_folders(
         .await?;
     }
 
-    if let Some(content_path) = content_path {
-        backend::content::clean(content_path, &content_files, any_failed).await?;
+    if let Some(content) = content {
+        content.clean(&content_files, any_failed).await?;
     }
 
     Ok(())
