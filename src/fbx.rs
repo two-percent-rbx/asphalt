@@ -84,6 +84,33 @@ impl Property<'_> {
             b'd' => 8,
             _ => return Ok(None),
         };
+        let bytes = self.array_bytes(width)?;
+        Ok(Some(if width == 4 {
+            let (values, _) = bytes.as_chunks::<4>();
+            values
+                .iter()
+                .map(|v| f32::from_le_bytes(*v).into())
+                .collect()
+        } else {
+            let (values, _) = bytes.as_chunks::<8>();
+            values.iter().map(|v| f64::from_le_bytes(*v)).collect()
+        }))
+    }
+
+    /// The numbers of an array of i32, or `None` for anything else.
+    pub fn indices(&self) -> anyhow::Result<Option<Vec<i32>>> {
+        if self.0[0] != b'i' {
+            return Ok(None);
+        }
+        let bytes = self.array_bytes(4)?;
+        let (values, _) = bytes.as_chunks::<4>();
+        Ok(Some(
+            values.iter().map(|v| i32::from_le_bytes(*v)).collect(),
+        ))
+    }
+
+    /// An array's bytes, decompressed, of values of `width` bytes each.
+    fn array_bytes(&self, width: usize) -> anyhow::Result<Cow<'_, [u8]>> {
         let field = |at: usize| u32::from_le_bytes(self.0[at..at + 4].try_into().unwrap());
         let len = field(1) as usize * width;
         let stored = &self.0[13..];
@@ -100,16 +127,7 @@ impl Property<'_> {
             other => bail!("Unknown FBX array encoding {other}"),
         };
         ensure!(bytes.len() == len, "An FBX array isn't as long as it says");
-        Ok(Some(if width == 4 {
-            let (values, _) = bytes.as_chunks::<4>();
-            values
-                .iter()
-                .map(|v| f32::from_le_bytes(*v).into())
-                .collect()
-        } else {
-            let (values, _) = bytes.as_chunks::<8>();
-            values.iter().map(|v| f64::from_le_bytes(*v)).collect()
-        }))
+        Ok(bytes)
     }
 
     /// Replaces an array's numbers, keeping whether they're f32 or f64.

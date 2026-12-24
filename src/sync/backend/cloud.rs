@@ -237,7 +237,7 @@ impl Cloud {
             None
         } else {
             let mut asset = asset.clone();
-            asset.data = model::upload_data(&asset.data, &meshes)
+            asset.data = model::upload_data(&asset.data, &tree, &meshes)
                 .map_err(refuse)?
                 .into();
             Some(asset)
@@ -391,7 +391,7 @@ impl Cloud {
                             _ if test == "sideways" => stand_in_roblox_model(asset, &asset.data)?,
                             Some(uploaded) => stand_in_roblox_model(asset, uploaded)?,
                             None => {
-                                let uploaded = model::upload_data(&asset.data, meshes)?;
+                                let uploaded = model::upload_data(&asset.data, &tree, meshes)?;
                                 stand_in_roblox_model(asset, &uploaded)?
                             }
                         }

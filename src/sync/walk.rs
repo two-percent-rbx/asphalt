@@ -281,7 +281,8 @@ async fn process_entry(
                             Some(entry) => model::check_shapes(&meshes, &entry.parts)
                                 .with_context(|| format!("Uploaded as {}", entry.asset_id))?,
                             None => {
-                                model::upload_data(&asset.data, &meshes).with_context(cannot)?;
+                                model::upload_data(&asset.data, &tree, &meshes)
+                                    .with_context(cannot)?;
                             }
                         }
                     }

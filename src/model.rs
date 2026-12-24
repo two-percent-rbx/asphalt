@@ -145,6 +145,7 @@ pub struct NewMesh {
     pub name: String,
     /// The Size of its MeshPart, the bounds of the FBX's mesh in studs
     pub size: [f32; 3],
+    pub is_skinned: bool,
 }
 
 /// The new meshes among the new files of the tree read from `fbx`, each a
@@ -192,6 +193,10 @@ pub fn new_meshes(tree: &Tree, new: &[usize], fbx: &[u8]) -> anyhow::Result<Vec<
             file: index,
             name: file.node.clone(),
             size: [size.x, size.y, size.z],
+            is_skinned: matches!(
+                instance.properties.get(&"HasSkinnedMesh".into()),
+                Some(Variant::Bool(true))
+            ),
         });
     }
     if !problems.is_empty() {
@@ -296,11 +301,21 @@ pub fn apply_image_ids(
     Ok(())
 }
 
-/// The bytes to upload for an FBX whose new meshes are `meshes`, which Roblox
-/// makes in the axes of their parts.
-pub fn upload_data(fbx: &[u8], meshes: &[NewMesh]) -> anyhow::Result<Vec<u8>> {
+/// The bytes to upload for the FBX `tree` was read from, whose new meshes are
+/// `meshes`, which Roblox makes in the axes of their parts.
+pub fn upload_data(fbx: &[u8], tree: &Tree, meshes: &[NewMesh]) -> anyhow::Result<Vec<u8>> {
     let names = meshes.iter().map(|mesh| mesh.name.as_str());
-    upright::rewrite(fbx, &names.collect())
+    let data = upright::rewrite(fbx, &names.collect())?;
+    for mesh in meshes.iter().filter(|mesh| mesh.is_skinned) {
+        let own = &tree.files()[mesh.file].bytes;
+        upright::check_uploaded_skin(&data, &mesh.name, own, mesh.size).with_context(|| {
+            format!(
+                "The skinned mesh {} can't be uploaded, as Roblox wouldn't make the mesh rbx-fbx does",
+                mesh.name
+            )
+        })?;
+    }
+    Ok(data)
 }
 
 /// The smallest a part is on each axis, which a mesh may be flatter than.
@@ -628,7 +643,7 @@ mod tests {
 
     /// What Roblox makes of the watch as Asphalt uploads it.
     fn uploaded_model() -> WeakDom {
-        roblox_model(&upload_data(WATCH, &meshes(&watch())).unwrap())
+        roblox_model(&upload_data(WATCH, &watch(), &meshes(&watch())).unwrap())
     }
 
     #[test]

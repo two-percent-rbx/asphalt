@@ -11,10 +11,17 @@
 //! turned -90 degrees about X in the file's world. A mesh turned or scaled
 //! another way is made one of those, its node set to that turn and the rest
 //! baked into its geometry, and what can't be is an error.
+//!
+//! An FBX with skins also has its bones turned, in `skinned`.
 
 use crate::fbx::{Document, Node, Property};
 use anyhow::{Context, bail, ensure};
 use std::collections::{BTreeMap, HashMap, HashSet};
+
+mod check;
+mod skinned;
+
+pub use check::check_uploaded_skin;
 
 type Vec3 = [f64; 3];
 /// By rows, for column vectors.
@@ -61,11 +68,15 @@ const UNMEASURED: [(&str, f64); 9] = [
 /// 1 turned the meshes half a turn about X from their parts.
 pub const VERSION: u32 = 2;
 
-/// The FBX to upload for `data`, whose meshes named in `parts` are the parts
-/// of rbx-fbx's model. The same input always gives the same bytes.
+/// The FBX to upload for `data`, whose meshes named in `parts` are those Roblox
+/// has to make as rbx-fbx does. The same input always gives the same bytes.
 pub fn rewrite(data: &[u8], parts: &HashSet<&str>) -> anyhow::Result<Vec<u8>> {
     let mut document = Document::read(data)?;
     check_axes(&document)?;
+    if skinned::has_skins(&document) {
+        skinned::rewrite(&mut document, parts)?;
+        return document.write();
+    }
     let plan = plan(&document, parts)?;
 
     let objects = document
@@ -90,11 +101,13 @@ struct Local {
     scaling: Vec3,
 }
 
+/// What each part's geometry is multiplied by, by the geometry's id, and the
+/// part's name
+type Bakes = BTreeMap<i64, (Mat3, String)>;
+
 #[derive(Default)]
 struct Plan {
-    /// What each part's geometry is multiplied by, by the geometry's id, and
-    /// the part's name
-    bakes: BTreeMap<i64, (Mat3, String)>,
+    bakes: Bakes,
     /// The new transform of each node that isn't as Blender's default export
     /// has it, by id
     locals: BTreeMap<i64, Local>,
@@ -109,8 +122,19 @@ struct Model {
     /// Whether an animation turns or scales it. Blender keys both on whatever it
     /// animates, even one that only moves.
     is_animated: bool,
+    /// Whether an animation moves, turns or scales it
+    is_moved: bool,
     /// Its rotation and scale in its parent's space
     local: Mat3,
+    /// Where it is in its parent's space
+    translation: Vec3,
+}
+
+/// A rotation and scale, and then a move.
+#[derive(Clone, Copy)]
+struct Affine {
+    linear: Mat3,
+    translation: Vec3,
 }
 
 fn plan(document: &Document, parts: &HashSet<&str>) -> anyhow::Result<Plan> {
@@ -135,6 +159,7 @@ fn plan(document: &Document, parts: &HashSet<&str>) -> anyhow::Result<Plan> {
         animated[index] = model.is_animated || model.parent.is_some_and(|parent| animated[parent]);
 
         if let Some(bind) = binds.get(&model.id) {
+            let bind = &bind.linear;
             let size = bind.iter().flatten().fold(1e-9, |a: f64, b| a.max(b.abs()));
             ensure!(
                 is_near(&scale(bind, 1.0 / size), &scale(&world[index], 1.0 / size)),
@@ -148,17 +173,7 @@ fn plan(document: &Document, parts: &HashSet<&str>) -> anyhow::Result<Plan> {
             continue;
         };
 
-        // What Roblox makes of an animated mesh wasn't measured.
-        ensure!(
-            !animated[index],
-            "The mesh {name}, or what it hangs from, has animation, so it can't be uploaded the right way up; export the FBX without animation, or add it to fbx_animations if it's a clip"
-        );
-        let determinant = determinant(&world[index]);
-        ensure!(
-            determinant > 0.0,
-            "The mesh {name} is mirrored by its scale, so it can't be uploaded the right way up; apply its scale in Blender"
-        );
-        let size = determinant.cbrt();
+        let size = mesh_scale(name, &world[index], animated[index])?;
 
         if !is_near(&scale(&placed[index], 1.0 / size), &MEASURED_NODE) {
             ensure!(
@@ -176,26 +191,55 @@ fn plan(document: &Document, parts: &HashSet<&str>) -> anyhow::Result<Plan> {
             plan.locals.insert(model.id, local);
         }
 
-        let rotation = rotation_of(&world[index]);
-        let bake = scale(
-            &mul(
-                &mul(&ROBLOX_TURN, &RBX_FBX_TURN),
-                &mul(&transpose(&rotation), &world[index]),
-            ),
-            1.0 / size,
-        );
-        // The usual case, kept free of rounding.
-        let bake = if is_near(&bake, &TURN) { TURN } else { bake };
-        if let Some((other, other_name)) = plan.bakes.get(&geometry) {
-            ensure!(
-                is_near(other, &bake),
-                "The meshes {other_name} and {name} share their geometry but not their proportions, so they can't be uploaded the right way up; apply their scale in Blender"
-            );
-        } else {
-            plan.bakes.insert(geometry, (bake, name.clone()));
-        }
+        add_bake(&mut plan.bakes, geometry, name, &world[index], size)?;
     }
     Ok(plan)
+}
+
+/// The scale of a part's mesh whose rotation and scale in the file's world are
+/// `world`, if it's one that can be put in its geometry.
+fn mesh_scale(name: &str, world: &Mat3, is_animated: bool) -> anyhow::Result<f64> {
+    // What Roblox makes of an animated mesh wasn't measured.
+    ensure!(
+        !is_animated,
+        "The mesh {name}, or what it hangs from, has animation, so it can't be uploaded the right way up; export the FBX without animation, or add it to fbx_animations if it's a clip"
+    );
+    let determinant = determinant(world);
+    ensure!(
+        determinant > 0.0,
+        "The mesh {name} is mirrored by its scale, so it can't be uploaded the right way up; apply its scale in Blender"
+    );
+    Ok(determinant.cbrt())
+}
+
+/// Adds what the geometry of the part `name` is multiplied by, whose rotation
+/// and scale in the file's world are `world`.
+fn add_bake(
+    bakes: &mut Bakes,
+    geometry: i64,
+    name: &str,
+    world: &Mat3,
+    size: f64,
+) -> anyhow::Result<()> {
+    let rotation = rotation_of(world);
+    let bake = scale(
+        &mul(
+            &mul(&ROBLOX_TURN, &RBX_FBX_TURN),
+            &mul(&transpose(&rotation), world),
+        ),
+        1.0 / size,
+    );
+    // The usual case, kept free of rounding.
+    let bake = if is_near(&bake, &TURN) { TURN } else { bake };
+    if let Some((other, other_name)) = bakes.get(&geometry) {
+        ensure!(
+            is_near(other, &bake),
+            "The meshes {other_name} and {name} share their geometry but not their proportions, so they can't be uploaded the right way up; apply their scale in Blender"
+        );
+    } else {
+        bakes.insert(geometry, (bake, name.to_string()));
+    }
+    Ok(())
 }
 
 fn check_axes(document: &Document) -> anyhow::Result<()> {
@@ -296,6 +340,8 @@ fn read_models(document: &Document) -> anyhow::Result<Vec<Model>> {
             parent: None,
             geometry: None,
             is_animated: false,
+            is_moved: false,
+            translation: vector(node, "Lcl Translation", 0.0)?,
             local: rotation.map(|row| [0, 1, 2].map(|col| row[col] * scaling[col])),
         });
     }
@@ -312,7 +358,9 @@ fn read_models(document: &Document) -> anyhow::Result<Vec<Model>> {
         };
         if kind == b"OP" {
             // Only an animation's curves are connected to these.
-            models[parent].is_animated |= matches!(text(3), Some(b"Lcl Rotation" | b"Lcl Scaling"));
+            let model = &mut models[parent];
+            model.is_animated |= matches!(text(3), Some(b"Lcl Rotation" | b"Lcl Scaling"));
+            model.is_moved |= model.is_animated || text(3) == Some(b"Lcl Translation");
         }
         if kind != b"OO" {
             continue;
@@ -326,8 +374,8 @@ fn read_models(document: &Document) -> anyhow::Result<Vec<Model>> {
     Ok(models)
 }
 
-/// The rotation and scale of each model in a BindPose, by id.
-fn read_binds(document: &Document) -> anyhow::Result<HashMap<i64, Mat3>> {
+/// The transform of each model in a BindPose, by id.
+fn read_binds(document: &Document) -> anyhow::Result<HashMap<i64, Affine>> {
     let objects = document.node("Objects").context("The FBX has no Objects")?;
     let mut binds = HashMap::new();
     for pose in objects.children_named("Pose") {
@@ -335,23 +383,32 @@ fn read_binds(document: &Document) -> anyhow::Result<HashMap<i64, Mat3>> {
             continue;
         }
         for node in pose.children_named("PoseNode") {
-            let value = |name: &str| node.child(name)?.props.first();
-            let matrix = value("Matrix")
-                .map(Property::numbers)
-                .transpose()?
-                .flatten();
-            let (Some(id), Some(matrix)) = (value("Node").and_then(Property::as_i64), matrix)
-            else {
+            let (Some(id), Some(matrix)) = (pose_node_id(node), matrix(node, "Matrix")?) else {
                 bail!("The FBX has a BindPose that can't be read");
             };
-            ensure!(matrix.len() == 16, "A BindPose's Matrix isn't 4 by 4");
             // The first of two, as rbx-fbx has it.
-            binds
-                .entry(id)
-                .or_insert([0, 1, 2].map(|row| [0, 1, 2].map(|col| matrix[col * 4 + row])));
+            binds.entry(id).or_insert(matrix);
         }
     }
     Ok(binds)
+}
+
+/// The id of the model a `PoseNode` is of.
+fn pose_node_id(node: &Node) -> Option<i64> {
+    node.child("Node")?.props.first()?.as_i64()
+}
+
+/// The matrix in a node's child, which holds it by columns.
+fn matrix(node: &Node, name: &str) -> anyhow::Result<Option<Affine>> {
+    let array = node.child(name).and_then(|child| child.props.first());
+    let Some(values) = array.map(Property::numbers).transpose()?.flatten() else {
+        return Ok(None);
+    };
+    ensure!(values.len() == 16, "The FBX has a {name} that isn't 4 by 4");
+    Ok(Some(Affine {
+        linear: [0, 1, 2].map(|row| [0, 1, 2].map(|col| values[col * 4 + row])),
+        translation: [0, 1, 2].map(|row| values[12 + row]),
+    }))
 }
 
 /// The models' indices, each after its parent's.
@@ -548,7 +605,7 @@ mod tests {
     fn rewritten(data: &[u8]) -> anyhow::Result<Vec<u8>> {
         let tree = model::build(data, &BTreeMap::new(), "model")?;
         let meshes = model::new_meshes(&tree, &model::new_files(&tree), data)?;
-        model::upload_data(data, &meshes)
+        model::upload_data(data, &tree, &meshes)
     }
 
     /// Checks that Roblox makes rbx-fbx's meshes of the rewritten file, by the
