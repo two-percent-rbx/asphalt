@@ -26,7 +26,7 @@ indicatif-log-bridge = "0.2.3"
 log = "0.4.29"
 notify-debouncer-mini = "0.8.0"
 # A git dependency until rbx-fbx is published; then it moves to a crates.io version.
-rbx-fbx = { git = "https://github.com/two-percent-rbx/rbx-fbx", rev = "bd5c8ac8546983ad432d4b700c34445475fc755e", default-features = false }
+rbx-fbx = { git = "https://github.com/two-percent-rbx/rbx-fbx", rev = "49f90428294145785ab6a3e04a85b05f1f9aabaa", default-features = false }
 rbx_binary = { version = "3.0.0", features = ["serde"] }
 rbx_dom_weak = "4.2.0"
 rbx_xml = "3.0.0"
