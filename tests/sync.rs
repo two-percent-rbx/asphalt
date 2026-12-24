@@ -2326,6 +2326,124 @@ fn cloud_uploads_and_downloads_a_duplicate_model_once() {
     assert!(lockfile_entry(&project, &source)["parts"].is_table());
 }
 
+/// Lies about the watch in the lockfile, as an Asphalt that uploaded the FBX
+/// as it is left it: uploaded as asset 1, its parts' Y and Z swapped.
+fn write_sideways_lockfile(project: &Project, source: &ChildPath) {
+    let path = project.dir.child("asphalt.lock.toml");
+    let mut lockfile: toml::Table = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    let entry = &mut lockfile["inputs"]["assets"][&hash(source)];
+    entry["asset_id"] = 1.into();
+    for (_, part) in entry["parts"].as_table_mut().unwrap() {
+        part["mesh_id"] = "rbxassetid://2".into();
+        part["initial_size"].as_array_mut().unwrap().swap(1, 2);
+    }
+    project.write_lockfile(lockfile);
+}
+
+#[test]
+fn cloud_uploads_a_model_with_sideways_meshes_again() {
+    let project = Project::new();
+    project.write_config(local_config());
+    let source = project.add_file_at("input/models/watch.fbx", "fbx/rigged_watch.fbx");
+    cloud_sync(&project).success();
+    let good = lockfile_entry(&project, &source);
+
+    write_sideways_lockfile(&project, &source);
+    project
+        .run()
+        .args(["sync", "cloud", "--dry-run"])
+        .assert()
+        .failure()
+        .stderr(contains(
+            "Dry run: model models/watch.fbx would be uploaded again",
+        ))
+        .stderr(contains("1 new assets would be synced"));
+
+    let sync = || {
+        project
+            .run()
+            .args(["sync", "--api-key", "test", "-v"])
+            .assert()
+    };
+    sync()
+        .success()
+        .stderr(contains("Uploading models/watch.fbx").count(1));
+    assert_eq!(lockfile_entry(&project, &source), good);
+
+    sync()
+        .success()
+        .stderr(contains("Uploading").not())
+        .stderr(contains("Downloading").not());
+    assert_eq!(lockfile_entry(&project, &source), good);
+}
+
+#[test]
+fn cloud_uploads_again_when_an_old_upload_turns_out_sideways() {
+    let project = Project::new();
+    project.write_config(local_config());
+    let source = project.add_file_at("input/models/watch.fbx", "fbx/rigged_watch.fbx");
+    cloud_sync(&project).success();
+    let good = lockfile_entry(&project, &source);
+
+    write_sideways_lockfile(&project, &source);
+    let path = project.dir.child("asphalt.lock.toml");
+    let mut lockfile: toml::Table = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    lockfile["inputs"]["assets"][&hash(&source)]
+        .as_table_mut()
+        .unwrap()
+        .remove("parts");
+    project.write_lockfile(lockfile);
+
+    cloud_sync(&project)
+        .success()
+        .stderr(contains("models/watch.fbx is uploaded again"));
+    assert_eq!(lockfile_entry(&project, &source), good);
+}
+
+#[test]
+fn cloud_fails_when_a_new_upload_is_sideways() {
+    let project = Project::new();
+    project.write_config(local_config());
+    let source = project.add_file_at("input/models/watch.fbx", "fbx/rigged_watch.fbx");
+
+    project
+        .run()
+        .env("ASPHALT_TEST", "sideways")
+        .args(["sync", "--api-key", "test", "-v"])
+        .assert()
+        .failure()
+        .stderr(contains("Uploading models/watch.fbx").count(1))
+        .stderr(contains("aren't the shape of their parts"))
+        .stderr(contains("WristDeviceStrap"));
+
+    let entry = lockfile_entry(&project, &source);
+    assert!(entry.get("parts").is_none());
+    project
+        .dir
+        .child("output/assets/models/watch.rbxm")
+        .assert(predicate::path::missing());
+}
+
+#[test]
+fn local_without_the_content_folder_leaves_out_a_model_with_sideways_meshes() {
+    let project = Project::new();
+    project.write_config(local_config());
+    let source = project.add_file_at("input/models/watch.fbx", "fbx/rigged_watch.fbx");
+    cloud_sync(&project).success();
+    write_sideways_lockfile(&project, &source);
+
+    project
+        .run()
+        .env(
+            "ASPHALT_CONTENT_PATH",
+            project.content.path().join("missing"),
+        )
+        .args(["sync", "local"])
+        .assert()
+        .success()
+        .stderr(contains("models/watch.fbx is left out"));
+}
+
 fn instance_models_config() -> toml::Table {
     toml! {
         [creator]

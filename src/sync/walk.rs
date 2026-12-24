@@ -5,7 +5,11 @@ use crate::{
     glob::Glob,
     hash::Hash,
     lockfile::Lockfile,
-    sync::{TargetBackend, backend::Uploaded},
+    model,
+    sync::{
+        TargetBackend,
+        backend::{Uploaded, local::build_model},
+    },
 };
 use anyhow::Context;
 use fs_err::tokio as fs;
@@ -169,6 +173,18 @@ async fn process_entry(
             .get(&state.input_name, &asset.hash)
     };
 
+    // The meshes an older Asphalt uploaded lie on their sides, so such an
+    // entry counts as not uploaded.
+    let mut is_misshapen = false;
+    if asset.is_fbx_model()
+        && let Some(entry) = lockfile_entry
+        && !entry.parts.is_empty()
+        && let Ok(model) = build_model(&asset).await
+    {
+        is_misshapen = !model::misshapen_parts(&model, &entry.parts).is_empty();
+    }
+    let lockfile_entry = lockfile_entry.filter(|_| !is_misshapen);
+
     // Each local file, and each model, is named after its own path, so
     // duplicates are written too.
     let is_local = matches!(state.params.target, SyncTarget::Local { .. });
@@ -179,6 +195,7 @@ async fn process_entry(
             "Dry run: model {} {}",
             asset.path,
             match lockfile_entry {
+                None if is_misshapen => "would be uploaded again, as the meshes Roblox made of it aren't the shape of its parts".to_string(),
                 None => "would be uploaded, and what Roblox makes of it downloaded".to_string(),
                 Some(entry) if entry.parts.is_empty() => format!(
                     "is uploaded as {}, and what Roblox made of it would be downloaded",
@@ -190,6 +207,12 @@ async fn process_entry(
                 ),
             }
         );
+        // One that can't be uploaded fails the dry run too.
+        if lockfile_entry.is_none()
+            && let Ok(model) = build_model(&asset).await
+        {
+            model::upload_data(&asset.data, &model)?;
+        }
     }
 
     if is_dry_run && is_instance_model {
