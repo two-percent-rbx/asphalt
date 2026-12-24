@@ -3,7 +3,7 @@ use crate::{
     cli::{SyncArgs, SyncTarget},
     config::Config,
     hash::Hash,
-    lockfile::{LockfileEntry, RawLockfile},
+    lockfile::{Lockfile, LockfileEntry, RawLockfile},
     sync::{backend::Backend, collect::collect_events},
 };
 use anyhow::{Context, bail};
@@ -30,28 +30,53 @@ enum TargetBackend {
     Local(backend::Local),
 }
 
+/// What a backend gives an asset.
+struct TargetSynced {
+    asset_ref: Option<AssetRef>,
+    /// What the lockfile keeps of the asset, when it's more than the
+    /// asset_ref's id
+    lockfile_entry: Option<LockfileEntry>,
+    /// What the lockfile keeps of each image a model needed, by the hash of
+    /// its bytes
+    images: Vec<(Hash, LockfileEntry)>,
+}
+
+impl TargetSynced {
+    fn of(asset_ref: Option<AssetRef>) -> Self {
+        Self {
+            asset_ref,
+            lockfile_entry: None,
+            images: Vec::new(),
+        }
+    }
+}
+
 impl TargetBackend {
     pub async fn sync(
         &self,
         input_name: &str,
         asset: &Asset,
         lockfile_entry: Option<&LockfileEntry>,
-    ) -> anyhow::Result<(Option<AssetRef>, Option<LockfileEntry>)> {
+        lockfile: &Lockfile,
+    ) -> anyhow::Result<TargetSynced> {
         match self {
             Self::Cloud(cloud_backend) => {
                 let synced = cloud_backend
-                    .sync(input_name, asset, lockfile_entry)
+                    .sync(input_name, asset, lockfile_entry, lockfile)
                     .await?;
-                Ok((Some(synced.asset_ref), synced.lockfile_entry))
+                Ok(TargetSynced {
+                    asset_ref: Some(synced.asset_ref),
+                    lockfile_entry: synced.lockfile_entry,
+                    images: synced.images,
+                })
             }
-            Self::Debug(debug_backend) => {
-                Ok((debug_backend.sync(asset, lockfile_entry).await?, None))
-            }
-            Self::Local(local_backend) => Ok((
+            Self::Debug(debug_backend) => Ok(TargetSynced::of(
+                debug_backend.sync(asset, lockfile_entry).await?,
+            )),
+            Self::Local(local_backend) => Ok(TargetSynced::of(
                 local_backend
-                    .sync(input_name, asset, lockfile_entry)
+                    .sync(input_name, asset, lockfile_entry, lockfile)
                     .await?,
-                None,
             )),
         }
     }
@@ -71,12 +96,14 @@ enum Event {
         /// What the lockfile keeps of the asset, when it's more than the
         /// asset_ref's id
         lockfile_entry: Option<LockfileEntry>,
+        /// What the lockfile keeps of the images of a model, by hash
+        images: Vec<(Hash, LockfileEntry)>,
     },
     Failed {
         path: PathBuf,
-        /// What the lockfile keeps of an asset that was uploaded before it
-        /// failed, with its input and hash
-        uploaded: Option<(String, Hash, LockfileEntry)>,
+        /// What the lockfile keeps of the assets that were uploaded before it
+        /// failed, with their input and hash
+        uploaded: Vec<(String, Hash, LockfileEntry)>,
     },
 }
 

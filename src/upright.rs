@@ -546,7 +546,9 @@ mod tests {
     }
 
     fn rewritten(data: &[u8]) -> anyhow::Result<Vec<u8>> {
-        model::upload_data(data, &model::build(data, "model")?)
+        let tree = model::build(data, &BTreeMap::new(), "model")?;
+        let meshes = model::new_meshes(&tree, &model::new_files(&tree), data)?;
+        model::upload_data(data, &meshes)
     }
 
     /// Checks that Roblox makes rbx-fbx's meshes of the rewritten file, by the
@@ -557,10 +559,10 @@ mod tests {
     /// mesh of the rewritten file is that geometry by `RBX_FBX_TURN`, which
     /// says what the geometry is, triangles, normals and UVs with it.
     fn check_upright(data: &[u8]) -> (usize, f32, f32) {
-        let own = model::build(data, "model").unwrap();
+        let own = rbx_fbx::fbx_to_model(data, "model").unwrap();
         let uploaded = rewritten(data).unwrap();
         assert!(uploaded == rewritten(data).unwrap(), "not deterministic");
-        let uploaded = model::build(&uploaded, "model").unwrap();
+        let uploaded = rbx_fbx::fbx_to_model(&uploaded, "model").unwrap();
         assert_eq!(own.parts().len(), uploaded.parts().len());
 
         let (mut position_off, mut normal_off) = (0.0f32, 0.0f32);
@@ -684,7 +686,7 @@ mod tests {
         assert_eq!(roblox[0], [-1.0, 3.0, 2.0]);
 
         // The shape's bounds are centred, so rbx-fbx doesn't move it.
-        let own = model::build(&data, "model").unwrap();
+        let own = rbx_fbx::fbx_to_model(&data, "model").unwrap();
         let part = own.parts().iter().find(|part| part.name == name).unwrap();
         let (own, _) = mesh(&part.mesh);
         let is_in = |roblox: &[f64; 3]| {
