@@ -25,7 +25,7 @@ indicatif-log-bridge = "0.2.3"
 log = "0.4.29"
 notify-debouncer-mini = "0.8.0"
 # A git dependency until rbx-fbx is published; then it moves to a crates.io version.
-rbx-fbx = { git = "https://github.com/two-percent-rbx/rbx-fbx", rev = "dff9e8485fd243ae5b513a7f287f80405783f1ad", default-features = false }
+rbx-fbx = { git = "https://github.com/two-percent-rbx/rbx-fbx", rev = "52935106e099f28a081196dcabb5970813464ad1", default-features = false }
 rbx_binary = { version = "3.0.0", features = ["serde"] }
 rbx_dom_weak = "4.2.0"
 rbx_xml = "3.0.0"
@@ -60,9 +60,3 @@ insta.opt-level = 3
 [profile.dist]
 inherits = "release"
 lto = "thin"
-
-# rbx-fbx's tree API (fbx_to_tree) is on a local branch stack that isn't pushed
-# yet. Until it is, the git dependency above is patched with that checkout, and
-# the rev moves to the pushed commit once it's there.
-[patch."https://github.com/two-percent-rbx/rbx-fbx"]
-rbx-fbx = { path = "C:/Git Repositories/rbx-fbx-worktrees/unions" }

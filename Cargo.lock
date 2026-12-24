@@ -2433,6 +2433,7 @@ dependencies = [
 [[package]]
 name = "rbx-fbx"
 version = "0.1.0"
+source = "git+https://github.com/two-percent-rbx/rbx-fbx?rev=52935106e099f28a081196dcabb5970813464ad1#52935106e099f28a081196dcabb5970813464ad1"
 dependencies = [
  "anyhow",
  "base64 0.13.1",
