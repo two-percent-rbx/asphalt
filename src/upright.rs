@@ -56,6 +56,10 @@ const UNMEASURED: [(&str, f64); 9] = [
     ("InheritType", 1.0),
 ];
 
+/// Kept in the lockfile for each model uploaded. Raise it when a change to the
+/// rewrite means that models already uploaded have to be again.
+pub const VERSION: u32 = 1;
+
 /// The FBX to upload for `data`, whose meshes named in `parts` are the parts
 /// of rbx-fbx's model. The same input always gives the same bytes.
 pub fn rewrite(data: &[u8], parts: &HashSet<&str>) -> anyhow::Result<Vec<u8>> {

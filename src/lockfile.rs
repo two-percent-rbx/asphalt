@@ -1,4 +1,4 @@
-use crate::{hash::Hash, model::RobloxParts};
+use crate::{hash::Hash, model::RobloxParts, upright};
 use anyhow::{Context, bail};
 use fs_err::tokio as fs;
 use serde::{Deserialize, Serialize};
@@ -18,6 +18,10 @@ pub struct Lockfile {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct LockfileEntry {
     pub asset_id: u64,
+    /// For an FBX model, the [`upright::VERSION`] it was rewritten by for its
+    /// upload. An Asphalt before there was one uploaded the file as it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rewrite: Option<u32>,
     /// For an FBX model, what Roblox made of each of its parts, so a sync
     /// doesn't download the model again
     #[serde(default, skip_serializing_if = "RobloxParts::is_empty")]
@@ -28,8 +32,23 @@ impl LockfileEntry {
     pub fn new(asset_id: u64) -> Self {
         Self {
             asset_id,
+            rewrite: None,
             parts: RobloxParts::new(),
         }
+    }
+
+    /// The entry of an FBX model just uploaded.
+    pub fn new_model(asset_id: u64) -> Self {
+        Self {
+            rewrite: Some(upright::VERSION),
+            ..Self::new(asset_id)
+        }
+    }
+
+    /// Whether an FBX model was uploaded as this Asphalt would upload it. One
+    /// that wasn't counts as not uploaded.
+    pub fn is_current_model(&self) -> bool {
+        self.rewrite == Some(upright::VERSION)
     }
 }
 

@@ -82,7 +82,7 @@ pub fn check_shapes(model: &Model, parts: &RobloxParts) -> anyhow::Result<()> {
     let misshapen = misshapen_parts(model, parts);
     if !misshapen.is_empty() {
         bail!(
-            "Roblox's meshes aren't the shape of their parts, so they'd show turned or squashed: {}",
+            "Roblox's meshes aren't the shape of their parts, so they'd show turned or squashed: {}. It isn't uploaded again until the FBX changes or its entry is deleted from the lockfile",
             misshapen.join(", ")
         );
     }

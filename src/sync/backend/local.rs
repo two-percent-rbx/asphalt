@@ -121,7 +121,9 @@ impl Local {
                 content_files.push(file.file);
             }
         } else if let Some(entry) = lockfile_entry
+            && entry.is_current_model()
             && model::has_every_part(&model, &entry.parts)
+            && model::check_shapes(&model, &entry.parts).is_ok()
         {
             model::apply_roblox_parts(&mut model, &entry.parts)?;
         } else {

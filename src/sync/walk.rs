@@ -173,17 +173,18 @@ async fn process_entry(
             .get(&state.input_name, &asset.hash)
     };
 
-    // The meshes an older Asphalt uploaded lie on their sides, so such an
-    // entry counts as not uploaded.
-    let mut is_misshapen = false;
-    if asset.is_fbx_model()
-        && let Some(entry) = lockfile_entry
-        && !entry.parts.is_empty()
-        && let Ok(model) = build_model(&asset).await
-    {
-        is_misshapen = !model::misshapen_parts(&model, &entry.parts).is_empty();
-    }
-    let lockfile_entry = lockfile_entry.filter(|_| !is_misshapen);
+    // An FBX model an older Asphalt uploaded as it was has its meshes on their
+    // sides, so its entry counts as not uploaded. One that isn't built as a
+    // model is still uploaded as it is.
+    let is_cloud = matches!(state.params.target, SyncTarget::Cloud { .. });
+    let model = if is_cloud && asset.is_fbx_model() {
+        build_model(&asset).await.ok()
+    } else {
+        None
+    };
+    let is_outdated =
+        model.is_some() && lockfile_entry.is_some_and(|entry| !entry.is_current_model());
+    let lockfile_entry = lockfile_entry.filter(|_| !is_outdated);
 
     // Each local file, and each model, is named after its own path, so
     // duplicates are written too.
@@ -191,11 +192,21 @@ async fn process_entry(
     let is_dry_run = matches!(state.params.target, SyncTarget::Cloud { dry_run: true });
 
     if is_dry_run && asset.is_fbx_model() {
+        // One that would fail the sync fails the dry run too.
+        if let Some(model) = &model {
+            match lockfile_entry {
+                Some(entry) => model::check_shapes(model, &entry.parts)
+                    .with_context(|| format!("Uploaded as {}", entry.asset_id))?,
+                None => {
+                    model::upload_data(&asset.data, model)?;
+                }
+            }
+        }
         info!(
             "Dry run: model {} {}",
             asset.path,
             match lockfile_entry {
-                None if is_misshapen => "would be uploaded again, as the meshes Roblox made of it aren't the shape of its parts".to_string(),
+                None if is_outdated => "would be uploaded again, as an older Asphalt uploaded it with its meshes on their sides".to_string(),
                 None => "would be uploaded, and what Roblox makes of it downloaded".to_string(),
                 Some(entry) if entry.parts.is_empty() => format!(
                     "is uploaded as {}, and what Roblox made of it would be downloaded",
@@ -207,12 +218,6 @@ async fn process_entry(
                 ),
             }
         );
-        // One that can't be uploaded fails the dry run too.
-        if lockfile_entry.is_none()
-            && let Ok(model) = build_model(&asset).await
-        {
-            model::upload_data(&asset.data, &model)?;
-        }
     }
 
     if is_dry_run && is_instance_model {

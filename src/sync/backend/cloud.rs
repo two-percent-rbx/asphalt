@@ -17,8 +17,8 @@ use std::{collections::HashMap, env, fmt, hash::Hash as StdHash, sync::Arc};
 use tokio::sync::{Mutex, OnceCell};
 
 /// Uploads each asset. An FBX model is built with rbx-fbx and uploaded turned
-/// (see `upright`), its parts given the meshes Roblox made of the upload, and written to the input's
-/// folder module as `sync local` writes it.
+/// (see `upright`), its parts given the meshes Roblox made of the upload, and
+/// written to the input's folder module as `sync local` writes it.
 pub struct Cloud {
     client: WebApiClient,
     /// The folder modules, or why they can't be used, which only matters
@@ -124,7 +124,12 @@ impl Cloud {
             Some(entry) => (entry.clone(), None),
             None => {
                 let upload = self.upload(input_name, asset, model.as_ref()).await?;
-                (LockfileEntry::new(upload.asset_id), Some(upload))
+                let entry = if model.is_some() {
+                    LockfileEntry::new_model(upload.asset_id)
+                } else {
+                    LockfileEntry::new(upload.asset_id)
+                };
+                (entry, Some(upload))
             }
         };
 
@@ -194,10 +199,12 @@ impl Cloud {
                     asset.path
                 );
                 let data = if let Ok(test) = env::var("ASPHALT_TEST") {
-                    // Without its bytes, it stands for an older Asphalt's
-                    // upload, of the file as it is.
-                    let uploaded = uploaded.filter(|_| test != "sideways");
-                    stand_in_roblox_model(uploaded.unwrap_or(&asset.data))?
+                    // "sideways" is a Roblox that the rewrite doesn't suit.
+                    match uploaded {
+                        _ if test == "sideways" => stand_in_roblox_model(&asset.data)?,
+                        Some(uploaded) => stand_in_roblox_model(uploaded)?,
+                        None => stand_in_roblox_model(&model::upload_data(&asset.data, model)?)?,
+                    }
                 } else {
                     self.client.download(asset_id).await?
                 };
@@ -222,26 +229,14 @@ impl Cloud {
 
         if !model::has_every_part(&model, &lockfile_entry.parts) {
             let uploaded = upload.as_ref().map(|upload| &upload.data);
-            let mut parts = self
+            lockfile_entry.parts = self
                 .roblox_parts(asset, &model, lockfile_entry.asset_id, uploaded)
                 .await?;
-            // An older Asphalt uploaded the file as it was, which Roblox makes
-            // meshes on other axes of. A new upload that's wrong too is an error.
-            if upload.is_none() && !model::misshapen_parts(&model, &parts).is_empty() {
-                info!(
-                    "{} is uploaded again: the meshes Roblox made of it as {} aren't the shape of its parts",
-                    asset.path, lockfile_entry.asset_id
-                );
-                let upload = self.upload(input_name, asset, Some(&model)).await?;
-                *lockfile_entry = LockfileEntry::new(upload.asset_id);
-                parts = self
-                    .roblox_parts(asset, &model, upload.asset_id, Some(&upload.data))
-                    .await?;
-            }
-            model::check_shapes(&model, &parts)?;
-            lockfile_entry.parts = parts;
         }
 
+        // Meshes that are wrong stay in the lockfile, so the next sync fails
+        // on them too, rather than upload the same again.
+        model::check_shapes(&model, &lockfile_entry.parts)?;
         model::apply_roblox_parts(&mut model, &lockfile_entry.parts)?;
         folders
             .write_model(input_name, &asset.path, &model, Vec::new())
