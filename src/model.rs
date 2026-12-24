@@ -153,7 +153,6 @@ pub struct NewMesh {
     pub name: String,
     /// The Size of its MeshPart, the bounds of the FBX's mesh in studs
     pub size: [f32; 3],
-    pub is_skinned: bool,
 }
 
 /// The new meshes among the new files of the tree read from `fbx`, each a
@@ -201,10 +200,6 @@ pub fn new_meshes(tree: &Tree, new: &[usize], fbx: &[u8]) -> anyhow::Result<Vec<
             file: index,
             name: file.node.clone(),
             size: [size.x, size.y, size.z],
-            is_skinned: matches!(
-                instance.properties.get(&"HasSkinnedMesh".into()),
-                Some(Variant::Bool(true))
-            ),
         });
     }
     if !problems.is_empty() {
@@ -314,11 +309,13 @@ pub fn apply_image_ids(
 pub fn upload_data(fbx: &[u8], tree: &Tree, meshes: &[NewMesh]) -> anyhow::Result<Vec<u8>> {
     let names = meshes.iter().map(|mesh| mesh.name.as_str());
     let data = upright::rewrite(fbx, &names.collect())?;
-    for mesh in meshes.iter().filter(|mesh| mesh.is_skinned) {
+    // A plain file's meshes are made by the measured rule as they are.
+    let has_skins = upright::has_skins(fbx);
+    for mesh in meshes.iter().filter(|_| has_skins) {
         let own = &tree.files()[mesh.file].bytes;
-        upright::check_uploaded_skin(&data, &mesh.name, own, mesh.size).with_context(|| {
+        upright::check_uploaded_mesh(&data, &mesh.name, own, mesh.size).with_context(|| {
             format!(
-                "The skinned mesh {} can't be uploaded, as Roblox wouldn't make the mesh rbx-fbx does",
+                "The mesh {} can't be uploaded, as Roblox wouldn't make the mesh rbx-fbx does",
                 mesh.name
             )
         })?;
@@ -333,13 +330,13 @@ pub fn has_face(tree: &Tree, mesh: &NewMesh) -> bool {
     tree.files()[mesh.file].bytes.starts_with(b"version 5.")
 }
 
-/// Fails if `roblox`, the file of the mesh Roblox made of a new skinned mesh,
-/// isn't that mesh.
-pub fn check_skin(tree: &Tree, mesh: &NewMesh, roblox: &[u8]) -> anyhow::Result<()> {
+/// Fails if `roblox`, the file of the mesh Roblox made of a new mesh of an FBX
+/// with skins, isn't that mesh.
+pub fn check_mesh(tree: &Tree, mesh: &NewMesh, roblox: &[u8]) -> anyhow::Result<()> {
     let own = &tree.files()[mesh.file].bytes;
-    upright::check_skin(own, roblox, mesh.size).with_context(|| {
+    upright::check_mesh(own, roblox, mesh.size).with_context(|| {
         format!(
-            "Roblox's mesh of the skinned mesh {} isn't known to be the one rbx-fbx made, so it could show bent. It isn't uploaded again until the FBX changes or its entry is deleted from the lockfile",
+            "Roblox's mesh of {} isn't known to be the one rbx-fbx made, so it could show turned or bent. It isn't uploaded again until the FBX changes or its entry is deleted from the lockfile",
             mesh.name
         )
     })

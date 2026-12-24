@@ -26,6 +26,10 @@ mod upright;
 mod util;
 mod web_api;
 
+#[cfg(test)]
+#[path = "../tests/common/skinned.rs"]
+mod skinned_fixture;
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let _ = dotenv();

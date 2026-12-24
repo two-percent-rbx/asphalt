@@ -1,13 +1,13 @@
-//! Checks that a skinned mesh is the one rbx-fbx made: its vertices, how much
-//! each bone moves each, and where each bone is bound. Roblox draws a skinned
-//! mesh by how far the model's `Bone`s are from where its bones are bound, so
-//! one bound elsewhere shows bent.
+//! Checks that a mesh of an FBX with skins is the one rbx-fbx made: its
+//! vertices, how much each bone moves each, and where each bone is bound.
+//! Roblox draws a skinned mesh by how far the model's `Bone`s are from where
+//! its bones are bound, so one bound elsewhere shows bent.
 //!
 //! What Roblox should make of an FBX is checked before it's uploaded, and what
 //! it made after.
 
 use super::{
-    skinned::{invert, place_in, read_clusters},
+    skinned::{read_clusters, worlds},
     *,
 };
 use rbx_dom_weak::{
@@ -30,7 +30,7 @@ const MOST_BONES: usize = 4;
 /// Each bone's weight on a vertex, by the bone's name.
 type Weights = BTreeMap<String, f64>;
 
-/// A skinned mesh in the space of a part it fills.
+/// A mesh, skinned or not, in the space of a part it fills.
 struct Skin {
     vertices: Vec<Vec3>,
     weights: Vec<Weights>,
@@ -38,11 +38,9 @@ struct Skin {
     bones: BTreeMap<String, Affine>,
 }
 
-/// Fails if Roblox shouldn't make the skinned mesh `own`, of the mesh `name` in
-/// an FBX as it's uploaded. That's by what was measured of a plain mesh: its
-/// geometry turned half a turn about its Y, here with where its bones are on
-/// it. That the bones are turned so, and keep their own axes, is assumed.
-pub fn check_uploaded_skin(
+/// Fails if Roblox shouldn't make the mesh `own` of the mesh `name` in an FBX
+/// with skins as it's uploaded, by the rule in `skinned`.
+pub fn check_uploaded_mesh(
     uploaded: &[u8],
     name: &str,
     own: &[u8],
@@ -65,10 +63,11 @@ pub fn check_uploaded_skin(
     })
 }
 
-/// Fails if `roblox`, the file of the mesh Roblox made of the skinned mesh
-/// `own`, isn't the same mesh, but for a scale. Both are of a part of the Size
-/// `size`.
-pub fn check_skin(own: &[u8], roblox: &[u8], size: [f32; 3]) -> anyhow::Result<()> {
+/// Fails if `roblox`, the file of the mesh Roblox made of `own`, isn't the same
+/// mesh, but for a scale. Both are of a part of the Size `size`. Roblox's can
+/// have more bones that move nothing, as it has every bone above those of its
+/// skin.
+pub fn check_mesh(own: &[u8], roblox: &[u8], size: [f32; 3]) -> anyhow::Result<()> {
     let own = read_mesh(own, size).context("Failed to read rbx-fbx's mesh")?;
     let roblox = read_mesh(roblox, size).context("Failed to read Roblox's mesh")?;
     compare(&own, &roblox, is_same)
@@ -97,7 +96,14 @@ fn compare(
     let sides = [0, 1, 2].map(|axis| high[axis] - low[axis]);
     let longest = sides.into_iter().fold(0.0, f64::max);
 
-    ensure!(!other.bones.is_empty(), "it isn't skinned to any bone");
+    ensure!(
+        own.bones.is_empty() || !other.bones.is_empty(),
+        "it isn't skinned to any bone"
+    );
+    ensure!(
+        !own.bones.is_empty() || other.bones.is_empty(),
+        "it's skinned, which rbx-fbx's isn't"
+    );
     for (name, own) in &own.bones {
         let Some(other) = other.bones.get(name) else {
             bail!("its bone {name} is missing, or moves nothing");
@@ -196,30 +202,13 @@ fn read_mesh(mesh: &[u8], size: [f32; 3]) -> anyhow::Result<Skin> {
     assets.0.insert(key, mesh.to_vec());
     let fbx = rbx_fbx::tree_to_fbx(&dom, &[model], &assets)?;
 
-    // rbx-fbx turns a geometry to its part, which here isn't turned, and
-    // Roblox's world is the file's by the same half turn as a geometry's.
-    let mut skin = read_fbx(&Document::read(&fbx)?, PART)?.skin;
-    for vertex in &mut skin.vertices {
-        *vertex = mul_vec(&RBX_FBX_TURN, vertex);
-    }
-    for bound in skin.bones.values_mut() {
-        bound.linear = mul(&ROBLOX_TURN, &bound.linear);
-        bound.translation = mul_vec(&ROBLOX_TURN, &bound.translation);
-    }
-    Ok(skin)
+    Ok(read_fbx(&Document::read(&fbx)?, PART)?.0)
 }
 
 /// The mesh Roblox should make of the mesh `name` in an FBX as it's uploaded,
 /// its longest side taken to that of `size`.
 fn read_uploaded(fbx: &[u8], name: &str, size: [f32; 3]) -> anyhow::Result<Skin> {
-    let FbxSkin {
-        mut skin,
-        world,
-        used,
-    } = read_fbx(&Document::read(fbx)?, name)?;
-    for vertex in &mut skin.vertices {
-        *vertex = mul_vec(&ROBLOX_TURN, vertex);
-    }
+    let (mut skin, used) = read_fbx(&Document::read(fbx)?, name)?;
     let [low, high] = [f64::min as fn(f64, f64) -> f64, f64::max].map(|pick| {
         let vertices = used.iter().filter_map(|&index| skin.vertices.get(index));
         let corner = vertices
@@ -237,34 +226,33 @@ fn read_uploaded(fbx: &[u8], name: &str, size: [f32; 3]) -> anyhow::Result<Skin>
     for vertex in &mut skin.vertices {
         *vertex = in_part(*vertex);
     }
-    let world = world.with_context(|| format!("The mesh {name} isn't skinned to any bone"))?;
-    let from_world = invert(&world);
     for bound in skin.bones.values_mut() {
-        let on_geometry = place_in(&from_world, bound);
-        bound.linear = rotation_of(&mul(&ROBLOX_TURN, &on_geometry.linear));
-        bound.translation = in_part(mul_vec(&ROBLOX_TURN, &on_geometry.translation));
+        // Roblox turns a bone's own axes too, which rbx-fbx doesn't.
+        bound.linear = mul(&bound.linear, &ROBLOX_TURN);
+        bound.translation = in_part(bound.translation);
     }
     Ok(skin)
 }
 
-struct FbxSkin {
-    /// Its vertices as its geometry has them, and its bones where they're
-    /// bound in the file's world
-    skin: Skin,
-    /// Where its mesh is bound in the file's world, if it has a skin
-    world: Option<Affine>,
-    /// The vertices its faces use
-    used: Vec<usize>,
-}
-
-/// Reads the skinned mesh `name` of an FBX.
-fn read_fbx(document: &Document, name: &str) -> anyhow::Result<FbxSkin> {
+/// Reads the mesh `name` of an FBX, in the file's world by the half turn that
+/// both rbx-fbx and Roblox take it to Roblox's by, and which of its vertices
+/// its faces use.
+fn read_fbx(document: &Document, name: &str) -> anyhow::Result<(Skin, Vec<usize>)> {
     let models = read_models(document)?;
-    let id = models
-        .iter()
-        .filter(|model| model.is_mesh && model.name == name);
-    let id = id.filter_map(|model| model.geometry).next();
-    let id = id.with_context(|| format!("The FBX has no mesh {name}"))?;
+    let mesh = models.iter().zip(worlds(&models)?);
+    let (id, world) = mesh
+        .filter(|(model, _)| model.is_mesh && model.name == name)
+        .find_map(|(model, world)| Some((model.geometry?, world)))
+        .with_context(|| format!("The FBX has no mesh {name}"))?;
+    let turned = |place: &Affine| Affine {
+        linear: mul(&ROBLOX_TURN, &place.linear),
+        translation: mul_vec(&ROBLOX_TURN, &place.translation),
+    };
+    let world = turned(&world);
+    let in_world = |vertex: &Vec3| {
+        let moved = mul_vec(&world.linear, vertex);
+        [0, 1, 2].map(|axis| moved[axis] + world.translation[axis])
+    };
     let objects = document.node("Objects").context("The FBX has no Objects")?;
     let object = |id: i64| {
         objects
@@ -292,21 +280,20 @@ fn read_fbx(document: &Document, name: &str) -> anyhow::Result<FbxSkin> {
     let used = corners.into_iter().map(|at| if at < 0 { !at } else { at });
 
     let mut skin = Skin {
-        vertices: vertices.to_vec(),
+        vertices: vertices.iter().map(in_world).collect(),
         weights: vec![Weights::new(); vertices.len()],
         bones: BTreeMap::new(),
     };
-    let mut world = None;
     for cluster in read_clusters(document, &models) {
         if cluster.geometry != id {
             continue;
         }
         let node = object(cluster.id).context("The FBX has no such Cluster")?;
-        let places = (matrix(node, "TransformLink")?, matrix(node, "Transform")?);
-        let (Some(bone), (Some(link), Some(place))) = (cluster.bone, places) else {
+        let (Some(bone), Some(link)) = (cluster.bone, matrix(node, "TransformLink")?) else {
             bail!("The FBX has a Cluster without its bone or its place at bind");
         };
-        world = Some(place_in(&link, &place));
+        let mut bound = turned(&link);
+        bound.linear = rotation_of(&bound.linear);
         // One without these moves nothing.
         let (Some(points), Some(weights)) =
             (array(Some(node), "Indexes"), array(Some(node), "Weights"))
@@ -323,13 +310,10 @@ fn read_fbx(document: &Document, name: &str) -> anyhow::Result<FbxSkin> {
             // Less than a mesh file holds is nothing.
             if weight > 0.5 / 255.0 {
                 *vertex.entry(name.clone()).or_default() += weight;
-                skin.bones.insert(name.clone(), link);
+                skin.bones.insert(name.clone(), bound);
             }
         }
     }
-    Ok(FbxSkin {
-        skin,
-        world,
-        used: used.map(usize::try_from).collect::<Result<_, _>>()?,
-    })
+    let used = used.map(usize::try_from).collect::<Result<_, _>>()?;
+    Ok((skin, used))
 }

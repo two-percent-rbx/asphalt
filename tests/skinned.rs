@@ -71,42 +71,54 @@ fn local_writes_skinned_meshes() {
     }
 }
 
+/// Whatever the measured upload can't tell apart of how Roblox turns a mesh.
 #[test]
-fn cloud_takes_skinned_meshes_roblox_made_right() {
-    let project = project(&fixture::fbx());
-    sync(&project, "true")
-        .success()
-        .stderr(contains("Uploading beast.fbx").count(1))
-        .stderr(contains("Downloading Roblox's mesh of LeftWing in beast.fbx").count(1))
-        .stderr(contains("Downloading Roblox's mesh of RightWing in beast.fbx").count(1))
-        .stderr(contains("Roblox's mesh of Body").not());
+fn cloud_takes_the_meshes_roblox_made_right() {
+    for roblox in ["true", "constant"] {
+        let project = project(&fixture::fbx());
+        // Each is checked, also the one without a skin, but none of the model
+        // without any.
+        sync(&project, roblox)
+            .success()
+            .stderr(contains("Uploading beast.fbx").count(1))
+            .stderr(contains("Downloading Roblox's mesh of LeftWing in beast.fbx").count(1))
+            .stderr(contains("Downloading Roblox's mesh of RightWing in beast.fbx").count(1))
+            .stderr(contains("Downloading Roblox's mesh of Body in beast.fbx").count(1))
+            .stderr(contains("Downloading Roblox's mesh").count(3));
 
-    let model = output(&project, "beast");
-    let meshes = skinned_meshes(&model);
-    assert!(meshes.keys().eq(fixture::SKINNED), "{meshes:?}");
-    for uri in meshes.values() {
-        assert!(uri.starts_with("rbxassetid://"), "{uri}");
+        let model = output(&project, "beast");
+        let meshes = skinned_meshes(&model);
+        assert!(meshes.keys().eq(fixture::SKINNED), "{meshes:?}");
+        for uri in meshes.values() {
+            assert!(uri.starts_with("rbxassetid://"), "{uri}");
+        }
+
+        let written = fs::read(&model).unwrap();
+        sync(&project, roblox)
+            .success()
+            .stderr(contains("Uploading").not())
+            .stderr(contains("Downloading").not());
+        assert_eq!(fs::read(&model).unwrap(), written);
     }
-
-    let written = fs::read(&model).unwrap();
-    sync(&project, "true")
-        .success()
-        .stderr(contains("Uploading").not())
-        .stderr(contains("Downloading").not());
-    assert_eq!(fs::read(&model).unwrap(), written);
 }
 
 #[test]
-fn cloud_refuses_skinned_meshes_roblox_made_wrong() {
-    for (roblox, why) in [
-        ("bones_turned", "is bound turned from how rbx-fbx binds it"),
-        ("unskinned", "it isn't skinned to any bone"),
+fn cloud_refuses_meshes_roblox_made_wrong() {
+    for (roblox, part, why) in [
+        (
+            "bone_axes_kept",
+            "LeftWing",
+            "is bound turned from how rbx-fbx binds it",
+        ),
+        ("unskinned", "LeftWing", "it isn't skinned to any bone"),
+        // Of the same size, but facing the other way.
+        ("plain_turned", "Body", "aren't where rbx-fbx has them"),
     ] {
         let project = project(&fixture::fbx());
         let refused = || {
             sync(&project, roblox)
                 .failure()
-                .stderr(contains("Roblox's mesh of the skinned mesh LeftWing isn't"))
+                .stderr(contains(format!("Roblox's mesh of {part} isn't known")))
                 .stderr(contains(why))
         };
         refused()
@@ -133,6 +145,45 @@ fn cloud_refuses_skinned_meshes_roblox_made_wrong() {
             .stderr(contains("Uploading").not());
         output(&project, "beast").assert(exists());
     }
+}
+
+/// The rewrite each model of the lockfile was uploaded with.
+fn rewrites(project: &Project) -> Vec<i64> {
+    let lockfile = fs::read_to_string(project.dir.child("asphalt.lock.toml")).unwrap();
+    let lockfile: toml::Table = toml::from_str(&lockfile).unwrap();
+    let entries = lockfile["inputs"]["assets"].as_table().unwrap();
+    let rewrites = entries.values().filter_map(|entry| entry.get("rewrite"));
+    let mut rewrites: Vec<_> = rewrites.map(|value| value.as_integer().unwrap()).collect();
+    rewrites.sort_unstable();
+    rewrites
+}
+
+/// One uploaded as a plain file, which the first upload of one was.
+#[test]
+fn cloud_uploads_only_a_skinned_model_of_the_old_rewrite_again() {
+    let project = project(&fixture::fbx());
+    sync(&project, "true").success();
+    assert_eq!(rewrites(&project), [2, 3]);
+
+    let path = project.dir.child("asphalt.lock.toml");
+    let lockfile = fs::read_to_string(&path).unwrap();
+    path.write_str(&lockfile.replace("rewrite = 3", "rewrite = 2"))
+        .unwrap();
+    project
+        .run()
+        .args(["sync", "cloud", "--dry-run"])
+        .assert()
+        .failure()
+        .stderr(contains("model beast.fbx would be uploaded again"))
+        .stderr(contains("1 new assets would be synced"));
+    sync(&project, "true")
+        .success()
+        .stderr(contains("Uploading beast.fbx").count(1))
+        .stderr(contains("Uploading").count(1));
+    assert_eq!(fs::read_to_string(&path).unwrap(), lockfile);
+    sync(&project, "true")
+        .success()
+        .stderr(contains("Uploading").not());
 }
 
 #[test]

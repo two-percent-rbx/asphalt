@@ -161,7 +161,7 @@ impl Local {
             if !meshes.is_empty() {
                 match lockfile_entry {
                     Some(entry)
-                        if entry.is_current_model()
+                        if entry.is_current_model(&asset.data)
                             && model::has_every_part(&meshes, &entry.parts)
                             && model::check_shapes(&meshes, &entry.parts).is_ok() =>
                     {

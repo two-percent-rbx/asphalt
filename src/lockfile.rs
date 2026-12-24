@@ -37,18 +37,18 @@ impl LockfileEntry {
         }
     }
 
-    /// The entry of an FBX model just uploaded.
-    pub fn new_model(asset_id: u64) -> Self {
+    /// The entry of the FBX model `fbx`, just uploaded.
+    pub fn new_model(asset_id: u64, fbx: &[u8]) -> Self {
         Self {
-            rewrite: Some(upright::VERSION),
+            rewrite: Some(upright::version(fbx)),
             ..Self::new(asset_id)
         }
     }
 
-    /// Whether an FBX model was uploaded as this Asphalt would upload it. One
-    /// that wasn't counts as not uploaded.
-    pub fn is_current_model(&self) -> bool {
-        self.rewrite == Some(upright::VERSION)
+    /// Whether the FBX model `fbx` was uploaded as this Asphalt would upload it.
+    /// One that wasn't counts as not uploaded.
+    pub fn is_current_model(&self, fbx: &[u8]) -> bool {
+        self.rewrite == Some(upright::version(fbx))
     }
 }
 

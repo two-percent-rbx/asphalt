@@ -12,7 +12,8 @@
 //! another way is made one of those, its node set to that turn and the rest
 //! baked into its geometry, and what can't be is an error.
 //!
-//! An FBX with skins also has its bones turned, in `skinned`.
+//! Roblox makes something else of an FBX with skins, whose rewrite is
+//! `skinned`'s.
 
 use crate::fbx::{Document, Node, Property};
 use anyhow::{Context, bail, ensure};
@@ -21,7 +22,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 mod check;
 mod skinned;
 
-pub use check::{check_skin, check_uploaded_skin};
+pub use check::{check_mesh, check_uploaded_mesh};
+pub use skinned::{Bone, skeleton};
 
 type Vec3 = [f64; 3];
 /// By rows, for column vectors.
@@ -66,14 +68,31 @@ const UNMEASURED: [(&str, f64); 9] = [
 /// Kept in the lockfile for each model uploaded. Raise it when a change to the
 /// rewrite means that models already uploaded have to be again.
 /// 1 turned the meshes half a turn about X from their parts.
-pub const VERSION: u32 = 2;
+const VERSION: u32 = 2;
+/// The same for a model with skins, on its own so that neither uploads the
+/// other's again. 2 rewrote them as those without.
+const SKINNED_VERSION: u32 = 3;
+
+/// The version of the rewrite of the FBX `data`.
+pub fn version(data: &[u8]) -> u32 {
+    if has_skins(data) {
+        SKINNED_VERSION
+    } else {
+        VERSION
+    }
+}
+
+/// Whether a mesh of the FBX `data` has a skin.
+pub fn has_skins(data: &[u8]) -> bool {
+    Document::read(data).is_ok_and(|document| skinned::is_skinned(&document))
+}
 
 /// The FBX to upload for `data`, whose meshes named in `parts` are those Roblox
 /// has to make as rbx-fbx does. The same input always gives the same bytes.
 pub fn rewrite(data: &[u8], parts: &HashSet<&str>) -> anyhow::Result<Vec<u8>> {
     let mut document = Document::read(data)?;
     check_axes(&document)?;
-    if skinned::has_skins(&document) {
+    if skinned::is_skinned(&document) {
         skinned::rewrite(&mut document, parts)?;
         return document.write();
     }
@@ -117,6 +136,7 @@ struct Model {
     id: i64,
     name: String,
     is_mesh: bool,
+    is_bone: bool,
     parent: Option<usize>,
     geometry: Option<i64>,
     /// Whether an animation turns or scales it. Blender keys both on whatever it
@@ -132,9 +152,9 @@ struct Model {
 
 /// A rotation and scale, and then a move.
 #[derive(Clone, Copy)]
-struct Affine {
-    linear: Mat3,
-    translation: Vec3,
+pub struct Affine {
+    pub linear: Mat3,
+    pub translation: Vec3,
 }
 
 fn plan(document: &Document, parts: &HashSet<&str>) -> anyhow::Result<Plan> {
@@ -337,6 +357,7 @@ fn read_models(document: &Document) -> anyhow::Result<Vec<Model>> {
             id,
             name,
             is_mesh: text(2) == Some(b"Mesh"),
+            is_bone: matches!(text(2), Some(b"LimbNode" | b"Limb" | b"Root")),
             parent: None,
             geometry: None,
             is_animated: false,

@@ -1,26 +1,25 @@
-//! The rewrite of an FBX with skins, whose bones have to stay where they were
-//! on the vertices they move.
+//! The rewrite of an FBX with skins, of which Roblox makes something else than
+//! of one without.
 //!
-//! A skin is bound in the file's world: a cluster's `TransformLink` is its
-//! bone's place there, its `Transform` the mesh's place on that bone, and a
-//! `BindPose` has both in the file's world. Turning a geometry by `TURN` under
-//! a node that stays as it is turns its vertices, in the file's world, by
-//! `SCENE_TURN` about the node's origin. So the whole scene is turned by
-//! `SCENE_TURN` about the world's origin: each bone, in its node, its links
-//! and its poses, and where each mesh is. The turn of a mesh's node stays, as
-//! its geometry has it. That's one turn for every mesh, so meshes that share
-//! bones, as a character's do, still agree on them, and each vertex is bent to
-//! where it was, in the turned scene.
+//! With `D` for `ROBLOX_TURN`, it takes the whole scene to its own axes by `D`,
+//! as an upload of one showed: a mesh's vertices are the file's, by the
+//! rotation its node has in the file's world and then `D`, and a bone bound
+//! with the rotation `R` in the file's world is bound with `D * R * D`. Each
+//! mesh of the file is made so, with a skin or without.
 //!
-//! The file is then as consistent as it was, and by the rule measured for
-//! plain meshes Roblox's mesh has its bones where rbx-fbx's has. What Roblox
-//! makes of a skin wasn't measured, so what it made is checked (`check`).
+//! That gives rbx-fbx's vertices for a mesh whose node is as Blender's default
+//! export has it, `D * MEASURED_NODE` being `RBX_FBX_TURN`, so the scene stays
+//! as it is. rbx-fbx's bones are bound with `D * R`, so only each bone's own
+//! axes are given half a turn about its Y: in its node, its links and its
+//! poses. That moves no vertex, as each `Transform` is given it too.
+//!
+//! The upload only had meshes turned as `MEASURED_NODE`, which leaves open
+//! whether Roblox goes by a node's rotation or always by that one. So a part
+//! turned another way is made one of those, the rest baked into its geometry,
+//! and is right either way. A skinned one can't be: its bones, which others
+//! can share, would have to turn with it.
 
 use super::*;
-
-/// `MEASURED_NODE * TURN * MEASURED_NODE⁻¹`: what turning the geometry of a
-/// node by `TURN` is in the file's world.
-const SCENE_TURN: Mat3 = [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]];
 
 /// How far apart two places of a bone or a mesh may be and still be one,
 /// against their scale, and for their moves how far out they are. Blender's
@@ -36,7 +35,7 @@ pub struct Cluster {
 }
 
 /// Whether a geometry of the FBX has a skin.
-pub fn has_skins(document: &Document) -> bool {
+pub fn is_skinned(document: &Document) -> bool {
     !read_skins(document).is_empty()
 }
 
@@ -44,7 +43,6 @@ pub fn has_skins(document: &Document) -> bool {
 /// make as rbx-fbx does.
 pub fn rewrite(document: &mut Document, parts: &HashSet<&str>) -> anyhow::Result<()> {
     let plan = plan(document, parts)?;
-    let bake_of = |geometry: &i64| plan.bakes.get(geometry).map_or(&TURN, |(bake, _)| bake);
 
     let objects = document
         .node_mut("Objects")
@@ -53,33 +51,36 @@ pub fn rewrite(document: &mut Document, parts: &HashSet<&str>) -> anyhow::Result
         let is_bind_pose = node.props.get(2).and_then(Property::as_bytes) == Some(b"BindPose");
         if *node.name == *b"Pose" && is_bind_pose {
             for pose_node in &mut node.children {
-                let Some(bound) = matrix(pose_node, "Matrix")? else {
-                    continue;
-                };
-                let placed = pose_node_id(pose_node).and_then(|id| plan.placed.get(&id));
-                let place = placed.copied().unwrap_or_else(|| turned(&bound));
-                set_matrix(pose_node, "Matrix", &place)?;
+                let place = pose_node_id(pose_node).and_then(|id| plan.placed.get(&id));
+                if let Some(place) = place {
+                    set_matrix(pose_node, "Matrix", place)?;
+                }
             }
             continue;
         }
         let Some(id) = object_id(node) else { continue };
         if *node.name == *b"Geometry" {
-            // One that's no part's, such as a shape key, is turned as the rest.
-            turn_geometry(node, bake_of(&id))?;
+            if let Some((bake, _)) = plan.bakes.get(&id) {
+                turn_geometry(node, bake)?;
+            }
         } else if let Some((local, translation)) = plan.locals.get(&id) {
             set_vector(node, "Lcl Translation", *translation)?;
             set_vector(node, "Lcl Rotation", local.rotation)?;
             set_vector(node, "Lcl Scaling", local.scaling)?;
         } else if let Some(geometry) = plan.clusters.get(&id) {
-            for name in ["TransformLink", "TransformAssociateModel"] {
-                if let Some(place) = matrix(node, name)? {
-                    set_matrix(node, name, &turned(&place))?;
-                }
+            if let Some(mut link) = matrix(node, "TransformLink")? {
+                link.linear = mul(&link.linear, &ROBLOX_TURN);
+                set_matrix(node, "TransformLink", &link)?;
             }
             // The mesh's place on the bone, less what's now in its geometry.
-            if let Some(mut place) = matrix(node, "Transform")? {
-                place.linear = mul(&place.linear, &inverse(bake_of(geometry)));
-                set_matrix(node, "Transform", &place)?;
+            if let Some(place) = matrix(node, "Transform")? {
+                let bake = plan.bakes.get(geometry);
+                let bake = bake.map_or(IDENTITY, |(bake, _)| inverse(bake));
+                let on_bone = Affine {
+                    linear: mul(&mul(&ROBLOX_TURN, &place.linear), &bake),
+                    translation: mul_vec(&ROBLOX_TURN, &place.translation),
+                };
+                set_matrix(node, "Transform", &on_bone)?;
             }
         }
     }
@@ -88,13 +89,13 @@ pub fn rewrite(document: &mut Document, parts: &HashSet<&str>) -> anyhow::Result
 
 #[derive(Default)]
 struct SkinnedPlan {
+    /// Those that aren't the identity
     bakes: Bakes,
     /// The new transform of each node that has another, by id
     locals: BTreeMap<i64, (Local, Vec3)>,
-    /// The new place in the file's world of each node that isn't just turned
-    /// with the scene, by id
+    /// The new place in the file's world of each node that has another, by id
     placed: HashMap<i64, Affine>,
-    /// The geometry of each cluster, by the cluster's id
+    /// The geometry of each cluster of a bone, by the cluster's id
     clusters: HashMap<i64, i64>,
 }
 
@@ -108,12 +109,13 @@ fn plan(document: &Document, parts: &HashSet<&str>) -> anyhow::Result<SkinnedPla
         model.geometry.filter(|_| is_part)
     };
     let part_geometries: HashSet<i64> = models.iter().filter_map(part_of).collect();
-    // The bones of the parts' skins.
+    // The bones that bend parts, and those that bend any mesh.
     let bones: HashSet<usize> = clusters
         .iter()
         .filter(|cluster| part_geometries.contains(&cluster.geometry))
         .filter_map(|cluster| cluster.bone)
         .collect();
+    let bending: HashSet<usize> = clusters.iter().filter_map(|cluster| cluster.bone).collect();
 
     let mut plan = SkinnedPlan::default();
     // Each model's place in the file's world, as the file has it and as the
@@ -150,25 +152,28 @@ fn plan(document: &Document, parts: &HashSet<&str>) -> anyhow::Result<SkinnedPla
             "The bone {name}, which a mesh is skinned to, has animation, so the mesh can't be uploaded; export the FBX without animation, or add it to fbx_animations if it's a clip"
         );
 
-        let mut target = turned(&world[index]);
+        let mut target = world[index];
         let part = part_of(model);
         if let Some(geometry) = part {
             let linear = &world[index].linear;
             let size = mesh_scale(name, linear, animated[index])?;
+            let is_unturned = is_near(&rotation_of(linear), &MEASURED_NODE);
             if skinned.contains(&geometry) {
                 ensure!(
                     !moved[index],
                     "The skinned mesh {name}, or what it hangs from, has animation, so it can't be uploaded; export the FBX without animation"
                 );
                 ensure!(
-                    is_near(&rotation_of(linear), &MEASURED_NODE),
+                    is_unturned,
                     "The skinned mesh {name} is turned, so it can't be uploaded the right way up with its bones; apply its rotation in Blender"
                 );
             }
             add_bake(&mut plan.bakes, geometry, name, linear, size)?;
-            target.linear = scale(&MEASURED_NODE, size);
-        } else if model.geometry.is_some() {
-            target.linear = mul(&target.linear, &inverse(&TURN));
+            if !(is_unturned && plan.bakes[&geometry].0 == TURN) {
+                target.linear = scale(&MEASURED_NODE, size);
+            }
+        } else if model.is_bone || bending.contains(&index) {
+            target.linear = mul(&target.linear, &ROBLOX_TURN);
         }
 
         let new_local = place_in(&invert(&placed_above), &target);
@@ -187,14 +192,19 @@ fn plan(document: &Document, parts: &HashSet<&str>) -> anyhow::Result<SkinnedPla
                 // Where it is matters to no mesh that's taken from Roblox.
                 Err(_) => {
                     placed[index] = place_in(&placed_above, &local);
-                    plan.placed.insert(model.id, placed[index]);
                 }
             }
         }
-        if model.geometry.is_some() {
+        if !is_within(&placed[index], &world[index], ROUNDING) {
             plan.placed.insert(model.id, placed[index]);
         }
     }
+    // The turn a plain file's geometry is given is what Roblox gives this one's
+    // by its node.
+    for (bake, _) in plan.bakes.values_mut() {
+        *bake = mul(&transpose(&TURN), bake);
+    }
+    plan.bakes.retain(|_, (bake, _)| *bake != IDENTITY);
 
     for (mesh, world_of_mesh) in models.iter().zip(&world) {
         if let Some(geometry) = part_of(mesh) {
@@ -213,6 +223,7 @@ fn plan(document: &Document, parts: &HashSet<&str>) -> anyhow::Result<SkinnedPla
     }
     let clusters = clusters.iter();
     plan.clusters = clusters
+        .filter(|cluster| cluster.bone.is_some())
         .map(|cluster| (cluster.id, cluster.geometry))
         .collect();
     Ok(plan)
@@ -253,6 +264,61 @@ fn check_bound<'c>(
         );
     }
     Ok(())
+}
+
+/// A bone over a skinned mesh.
+pub struct Bone {
+    pub name: String,
+    /// The bone it hangs from, by its index
+    pub parent: Option<usize>,
+    /// Where it is in the file's world
+    pub place: Affine,
+}
+
+/// The bones that move a vertex of the mesh `name`, and those above them, each
+/// after its parent.
+pub fn skeleton(data: &[u8], name: &str) -> anyhow::Result<Vec<Bone>> {
+    let document = Document::read(data)?;
+    let models = read_models(&document)?;
+    let mesh = models
+        .iter()
+        .find(|model| model.is_mesh && model.name == name);
+    let geometry = mesh.and_then(|model| model.geometry);
+    let objects = document.node("Objects").context("The FBX has no Objects")?;
+    let moving: HashSet<i64> = objects
+        .children_named("Deformer")
+        .filter(|node| node.child("Weights").is_some())
+        .filter_map(object_id)
+        .collect();
+    let clusters = read_clusters(&document, &models).into_iter();
+    let bones = clusters
+        .filter(|cluster| Some(cluster.geometry) == geometry && moving.contains(&cluster.id));
+    let mut needed: HashSet<usize> = bones.filter_map(|cluster| cluster.bone).collect();
+    let order = parents_first(&models)?;
+    for &index in order.iter().rev() {
+        let parent = models[index]
+            .parent
+            .filter(|&parent| models[parent].is_bone);
+        if let Some(parent) = parent
+            && needed.contains(&index)
+        {
+            needed.insert(parent);
+        }
+    }
+    let worlds = worlds(&models)?;
+    let mut at = HashMap::new();
+    let mut skeleton = Vec::new();
+    for index in order.into_iter().filter(|index| needed.contains(index)) {
+        at.insert(index, skeleton.len());
+        skeleton.push(Bone {
+            name: models[index].name.clone(),
+            parent: models[index]
+                .parent
+                .and_then(|parent| at.get(&parent).copied()),
+            place: worlds[index],
+        });
+    }
+    Ok(skeleton)
 }
 
 /// The geometry of each `Skin`, by the skin's id.
@@ -338,12 +404,19 @@ pub fn invert(place: &Affine) -> Affine {
     }
 }
 
-/// A place in the file's world, turned with the scene.
-fn turned(place: &Affine) -> Affine {
-    Affine {
-        linear: mul(&SCENE_TURN, &place.linear),
-        translation: mul_vec(&SCENE_TURN, &place.translation),
+/// Each model's place in the file's world, by its nodes.
+pub fn worlds(models: &[Model]) -> anyhow::Result<Vec<Affine>> {
+    let mut worlds = vec![IDENTITY_PLACE; models.len()];
+    for index in parents_first(models)? {
+        let model = &models[index];
+        let above = model.parent.map_or(IDENTITY_PLACE, |at| worlds[at]);
+        let local = Affine {
+            linear: model.local,
+            translation: model.translation,
+        };
+        worlds[index] = place_in(&above, &local);
     }
+    Ok(worlds)
 }
 
 /// How far apart the rounding of f64s puts two places that are one.
@@ -379,13 +452,13 @@ fn set_matrix(node: &mut Node, name: &str, place: &Affine) -> anyhow::Result<()>
 }
 
 #[cfg(test)]
-#[path = "../../tests/common/skinned.rs"]
-mod fixture;
-
-#[cfg(test)]
 mod tests {
-    use super::{fixture::SKINNED, *};
-    use crate::{model, upright::check_uploaded_skin};
+    use super::*;
+    use crate::{
+        model,
+        skinned_fixture::{self as fixture, SKINNED},
+        upright::check_uploaded_mesh,
+    };
     use rbx_fbx::Tree;
 
     fn built(fbx: &[u8]) -> (Tree, Vec<model::NewMesh>) {
@@ -397,21 +470,6 @@ mod tests {
     fn upload(fbx: &[u8]) -> anyhow::Result<Vec<u8>> {
         let (tree, meshes) = built(fbx);
         model::upload_data(fbx, &tree, &meshes)
-    }
-
-    /// Each model's place in the file's world, by its nodes.
-    fn worlds(models: &[Model]) -> Vec<Affine> {
-        let mut worlds = vec![IDENTITY_PLACE; models.len()];
-        for index in parents_first(models).unwrap() {
-            let model = &models[index];
-            let above = model.parent.map_or(IDENTITY_PLACE, |parent| worlds[parent]);
-            let local = Affine {
-                linear: model.local,
-                translation: model.translation,
-            };
-            worlds[index] = place_in(&above, &local);
-        }
-        worlds
     }
 
     fn object<'n, 'a>(document: &'n Document<'a>, id: i64) -> &'n Node<'a> {
@@ -469,31 +527,17 @@ mod tests {
         bent
     }
 
-    /// Checks that every vertex, bent by the same pose, is where it was in the
-    /// turned scene.
+    /// Checks that every vertex, bent by the same pose, is where it was.
     fn check_bent(fbx: &[u8], uploaded: &[u8], pose: impl Fn(&str) -> Affine) {
-        let scene = Affine {
-            linear: SCENE_TURN,
-            translation: [0.0; 3],
-        };
-        let own = bent(fbx, &pose);
-        let turned_pose = |bone: &str| place_in(&place_in(&scene, &pose(bone)), &invert(&scene));
-        let uploaded = bent(uploaded, turned_pose);
+        let (own, uploaded) = (bent(fbx, &pose), bent(uploaded, &pose));
         assert!(!own.is_empty());
         assert_eq!(own.len(), uploaded.len());
         for (own, uploaded) in own.iter().zip(&uploaded) {
-            let expected = mul_vec(&SCENE_TURN, own);
             for axis in 0..3 {
-                let off = (expected[axis] - uploaded[axis]).abs();
-                assert!(off < 1e-3, "{expected:?} is at {uploaded:?}");
+                let off = (own[axis] - uploaded[axis]).abs();
+                assert!(off < 1e-3, "{own:?} is at {uploaded:?}");
             }
         }
-    }
-
-    #[test]
-    fn the_scene_is_turned_as_a_geometry_under_its_node() {
-        let turn = mul(&mul(&MEASURED_NODE, &TURN), &transpose(&MEASURED_NODE));
-        assert_eq!(turn, SCENE_TURN);
     }
 
     #[test]
@@ -520,7 +564,7 @@ mod tests {
     fn check_agrees(uploaded: &[u8]) {
         let document = Document::read(uploaded).unwrap();
         let models = read_models(&document).unwrap();
-        let worlds = worlds(&models);
+        let worlds = worlds(&models).unwrap();
         let binds = read_binds(&document).unwrap();
         assert!(!binds.is_empty());
         let clusters = read_clusters(&document, &models);
@@ -555,14 +599,14 @@ mod tests {
         let (tree, meshes) = built(&fbx);
         let wing = meshes.iter().find(|mesh| mesh.name == SKINNED[0]).unwrap();
         let own = &tree.files()[wing.file].bytes;
-        let check = |fbx: &[u8]| check_uploaded_skin(fbx, &wing.name, own, wing.size);
+        let check = |fbx: &[u8]| check_uploaded_mesh(fbx, &wing.name, own, wing.size);
 
         let uploaded = upload(&fbx).unwrap();
         check(&uploaded).unwrap();
         check(&fbx).unwrap_err();
 
-        // Its geometry turned, but not its bones.
-        let mut document = Document::read(&fbx).unwrap();
+        // Its geometry turned as in a plain file.
+        let mut document = Document::read(&uploaded).unwrap();
         for node in &mut document.node_mut("Objects").unwrap().children {
             if *node.name == *b"Geometry" {
                 turn_geometry(node, &TURN).unwrap();
@@ -646,66 +690,45 @@ mod tests {
         assert_refused(&fbx, "The skinned mesh LeftWing is turned");
     }
 
-    /// Checks that Roblox makes rbx-fbx's mesh of each new mesh without a skin,
-    /// by the measured rule, and returns how many there are.
-    fn check_plain(fbx: &[u8], uploaded: &[u8]) -> usize {
-        let (tree, meshes) = built(fbx);
-        let document = Document::read(uploaded).unwrap();
+    /// The vertices of each mesh, by its name.
+    fn vertices(fbx: &[u8]) -> BTreeMap<String, Vec<f64>> {
+        let document = Document::read(fbx).unwrap();
         let models = read_models(&document).unwrap();
-        let plain = meshes.iter().filter(|mesh| !mesh.is_skinned);
-        plain
-            .map(|mesh| {
-                let own = &tree.files()[mesh.file].bytes;
-                let own = own.strip_prefix(b"version 2.00\n").unwrap();
-                let count = u32::from_le_bytes(own[4..8].try_into().unwrap()) as usize;
-                let (own, _) = own[12..12 + count * 40].as_chunks::<40>();
-                let value = |bytes: &[u8]| f32::from_le_bytes(bytes.try_into().unwrap()).into();
-                let own: Vec<Vec3> = own
-                    .iter()
-                    .map(|vertex| [0, 4, 8].map(|at| value(&vertex[at..at + 4])))
-                    .collect();
-
-                let mut models = models.iter();
-                let model = models.find(|model| model.is_mesh && model.name == mesh.name);
-                let geometry = object(&document, model.unwrap().geometry.unwrap());
+        let meshes = models.into_iter().filter(|model| model.is_mesh);
+        meshes
+            .map(|model| {
+                let geometry = object(&document, model.geometry.unwrap());
                 let vertices = &geometry.child("Vertices").unwrap().props[0];
-                let vertices = vertices.numbers().unwrap().unwrap();
-                let (vertices, _) = vertices.as_chunks::<3>();
-                let roblox: Vec<Vec3> = vertices.iter().map(|v| mul_vec(&ROBLOX_TURN, v)).collect();
-
-                // The same but for a scale and where its middle is.
-                let bounds = |points: &[Vec3], axis: usize| {
-                    let values = || points.iter().map(|point| point[axis]);
-                    let low = values().fold(f64::INFINITY, f64::min);
-                    (low, values().fold(f64::NEG_INFINITY, f64::max) - low)
-                };
-                let all = |points: &[Vec3]| [0, 1, 2].map(|axis| bounds(points, axis));
-                let (own_bounds, roblox_bounds) = (all(&own), all(&roblox));
-                let longest = own_bounds
-                    .iter()
-                    .fold(0.0, |a: f64, (_, side)| a.max(*side));
-                let scale = longest
-                    / roblox_bounds
-                        .iter()
-                        .fold(0.0, |a: f64, (_, side)| a.max(*side));
-                for point in &own {
-                    let is_there = roblox.iter().any(|other| {
-                        (0..3).all(|axis| {
-                            let own = point[axis] - own_bounds[axis].0;
-                            let other = (other[axis] - roblox_bounds[axis].0) * scale;
-                            (own - other).abs() < longest * 1e-4
-                        })
-                    });
-                    assert!(is_there, "{}: {point:?} is missing", mesh.name);
-                }
+                (model.name, vertices.numbers().unwrap().unwrap())
             })
-            .count()
+            .collect()
     }
 
+    /// Of a turned part only the node changes, and of the skinned ones nothing.
     #[test]
-    fn a_plain_mesh_beside_skinned_ones_is_upright() {
+    fn geometry_stays_as_it_is() {
         let fbx = fixture::fbx();
-        assert_eq!(check_plain(&fbx, &upload(&fbx).unwrap()), 1);
+        assert_eq!(vertices(&upload(&fbx).unwrap()), vertices(&fbx));
+    }
+
+    /// The upload is checked against rbx-fbx's mesh.
+    #[test]
+    fn an_unevenly_scaled_part_beside_skinned_ones_is_baked() {
+        let fbx = edited(|node| {
+            let text = |at: usize| node.props.get(at).and_then(Property::as_bytes);
+            let is_it = *node.name == *b"Model"
+                && text(2) == Some(b"Mesh")
+                && text(1).is_some_and(|text| text.starts_with(b"Body\0"));
+            if is_it {
+                set_vector(node, "Lcl Scaling", [1.0, 2.0, 1.5]).unwrap();
+            }
+            is_it
+        });
+        let uploaded = upload(&fbx).unwrap();
+        check_agrees(&uploaded);
+        let (own, uploaded) = (vertices(&fbx), vertices(&uploaded));
+        assert_ne!(own[fixture::PLAIN], uploaded[fixture::PLAIN]);
+        assert_eq!(own[SKINNED[0]], uploaded[SKINNED[0]]);
     }
 
     /// Checks the FBXs with skins in `ASPHALT_SKINNED_FILES`, a list like
@@ -715,17 +738,12 @@ mod tests {
     fn real_skinned_files_are_upright() {
         for path in std::env::split_paths(&std::env::var_os("ASPHALT_SKINNED_FILES").unwrap()) {
             let fbx = std::fs::read(&path).unwrap();
-            let skinned = built(&fbx).1.iter().filter(|mesh| mesh.is_skinned).count();
-            // This checks the skinned ones.
+            // This checks each mesh.
             let uploaded = upload(&fbx).unwrap();
             assert!(uploaded == upload(&fbx).unwrap(), "not deterministic");
             check_agrees(&uploaded);
             check_bent(&fbx, &uploaded, posed);
-            let plain = check_plain(&fbx, &uploaded);
-            println!(
-                "{}: {skinned} skinned meshes, {plain} plain",
-                path.display()
-            );
+            println!("{}: {} meshes", path.display(), built(&fbx).1.len());
         }
     }
 

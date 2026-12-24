@@ -235,7 +235,7 @@ async fn process_entry(
     let is_cloud = matches!(state.params.target, SyncTarget::Cloud { .. });
     let is_outdated = is_cloud
         && asset.is_fbx_model()
-        && lockfile_entry.is_some_and(|entry| !entry.is_current_model())
+        && lockfile_entry.is_some_and(|entry| !entry.is_current_model(&asset.data))
         && build_model(&asset).await.is_ok();
     let lockfile_entry = lockfile_entry.filter(|_| !is_outdated);
 

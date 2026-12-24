@@ -8,7 +8,7 @@ use crate::{
     config::Config,
     hash::Hash,
     lockfile::{Lockfile, LockfileEntry},
-    model,
+    model, upright,
     web_api::WebApiClient,
 };
 use anyhow::{Context, bail};
@@ -317,7 +317,10 @@ impl Cloud {
             (Some(entry), _) => (entry.clone(), None),
             (None, Some(upload)) => {
                 let upload = self.upload(input_name, &upload).await?;
-                (LockfileEntry::new_model(upload.asset_id), Some(upload.data))
+                (
+                    LockfileEntry::new_model(upload.asset_id, &asset.data),
+                    Some(upload.data),
+                )
             }
             (None, None) => bail!("{} has nothing to upload", asset.path),
         };
@@ -396,8 +399,10 @@ impl Cloud {
                     let parts =
                         model::match_roblox_parts(meshes, &model::read_roblox_model(&data)?)?;
                     // Misshapen ones are kept in the lockfile, and refused below.
-                    if model::check_shapes(meshes, &parts).is_ok() {
-                        self.check_skins(asset, &tree, meshes, &parts, stand_in.as_ref())
+                    if upright::has_skins(&asset.data)
+                        && model::check_shapes(meshes, &parts).is_ok()
+                    {
+                        self.check_meshes(asset, &tree, meshes, &parts, stand_in.as_ref())
                             .await?;
                     }
                     anyhow::Ok(parts)
@@ -415,10 +420,12 @@ impl Cloud {
             .await
     }
 
-    /// Downloads the mesh Roblox made of each skinned mesh, and fails if one
-    /// isn't as rbx-fbx made it. What Roblox makes of a skin wasn't measured,
-    /// and its model tells nothing of where a mesh's bones are bound.
-    async fn check_skins(
+    /// Downloads the mesh Roblox made of each new mesh of an FBX with skins, and
+    /// fails if one isn't as rbx-fbx made it. Those without skins are checked
+    /// too, as Roblox makes something else of them than in a plain FBX. Its
+    /// model only tells their sizes, not which way they face or where a mesh's
+    /// bones are bound.
+    async fn check_meshes(
         &self,
         asset: &Asset,
         tree: &rbx_fbx::Tree,
@@ -426,10 +433,10 @@ impl Cloud {
         parts: &model::RobloxParts,
         stand_in: Option<&StandIn>,
     ) -> anyhow::Result<()> {
-        for mesh in meshes.iter().filter(|mesh| mesh.is_skinned) {
+        for mesh in meshes {
             let id = model::asset_id(&parts[&mesh.name].mesh_id)?;
             info!(
-                "Downloading Roblox's mesh of {} in {} ({id}) to check its skin",
+                "Downloading Roblox's mesh of {} in {} ({id}) to check it",
                 mesh.name, asset.path
             );
             let roblox = match stand_in {
@@ -438,7 +445,7 @@ impl Cloud {
                     format!("Failed to download Roblox's mesh of {}", mesh.name)
                 })?,
             };
-            model::check_skin(tree, mesh, &roblox)?;
+            model::check_mesh(tree, mesh, &roblox)?;
         }
         Ok(())
     }
