@@ -117,10 +117,16 @@ pub async fn sync(args: SyncArgs, mp: MultiProgress) -> anyhow::Result<()> {
     if let SyncTarget::Local { watch: true } = args.target() {
         return watch::watch(args, mp).await;
     }
-    sync_once(args, mp).await
+    sync_once(args, mp, &mut Vec::new()).await
 }
 
-async fn sync_once(args: SyncArgs, mp: MultiProgress) -> anyhow::Result<()> {
+/// Syncs once, and adds the folders it wrote in Studio's content folders to
+/// `content_written`, even if it fails later.
+async fn sync_once(
+    args: SyncArgs,
+    mp: MultiProgress,
+    content_written: &mut Vec<PathBuf>,
+) -> anyhow::Result<()> {
     let config = Config::read_from(args.project.clone()).await?;
     let target = args.target();
 
@@ -174,6 +180,9 @@ async fn sync_once(args: SyncArgs, mp: MultiProgress) -> anyhow::Result<()> {
 
     walk::walk(params, &config, &event_tx).await;
     drop(event_tx);
+    if let Some(content) = &content {
+        content_written.extend(content.written().await);
+    }
 
     let results = collector_handle.await??;
 

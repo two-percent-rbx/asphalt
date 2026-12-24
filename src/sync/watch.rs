@@ -46,10 +46,9 @@ pub async fn watch(args: SyncArgs, mp: MultiProgress) -> anyhow::Result<()> {
         );
 
         let mut installs = Installs::find();
-        if let Err(err) = super::sync_once(args.clone(), mp.clone()).await {
+        if let Err(err) = super::sync_once(args.clone(), mp.clone(), &mut installs.written).await {
             error!("{err:?}");
         }
-        installs.note_written(&args.project);
         info!("Watching for changes");
 
         loop {
