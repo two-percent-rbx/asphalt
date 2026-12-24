@@ -11,7 +11,7 @@ use rbx_fbx::fbx_to_keyframe_sequence;
 use relative_path::RelativePathBuf;
 use resvg::usvg::fontdb::{self};
 use serde::Serialize;
-use std::{ffi::OsStr, fmt, io::Cursor, sync::Arc};
+use std::{collections::BTreeMap, ffi::OsStr, fmt, io::Cursor, sync::Arc};
 
 type AssetCtor = fn(&[u8]) -> anyhow::Result<AssetType>;
 
@@ -53,6 +53,7 @@ pub fn is_supported_extension(ext: &OsStr) -> bool {
     SUPPORTED_EXTENSIONS.iter().any(|(e, _)| *e == ext)
 }
 
+#[derive(Clone)]
 pub struct Asset {
     /// Relative to Input prefix
     pub path: RelativePathBuf,
@@ -64,6 +65,9 @@ pub struct Asset {
     is_svg: bool,
     /// Whether it's written as an instance by both `sync local` and `sync cloud`, and never uploaded
     pub is_instance_model: bool,
+    /// For an FBX model, the files it names beside it, by name, which rbx-fbx
+    /// reads its images from. Set by [`Asset::set_beside`].
+    pub beside: BTreeMap<String, Vec<u8>>,
 }
 
 impl Asset {
@@ -95,6 +99,7 @@ impl Asset {
             hash,
             is_svg,
             is_instance_model: false,
+            beside: BTreeMap::new(),
         })
     }
 
@@ -114,7 +119,25 @@ impl Asset {
             hash,
             is_svg: false,
             is_instance_model: false,
+            beside: BTreeMap::new(),
         })
+    }
+
+    /// Gives an FBX model the files it names beside it, by name, which its hash
+    /// then covers, so a changed image is a changed model.
+    pub fn set_beside(&mut self, beside: BTreeMap<String, Vec<u8>>) {
+        if !beside.is_empty() {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(&self.data);
+            for (name, bytes) in &beside {
+                hasher.update(&(name.len() as u64).to_le_bytes());
+                hasher.update(name.as_bytes());
+                hasher.update(&(bytes.len() as u64).to_le_bytes());
+                hasher.update(bytes);
+            }
+            self.hash = Hash::from(hasher.finalize());
+        }
+        self.beside = beside;
     }
 
     /// Marks the asset as an instance model, which is written to the folder
@@ -137,20 +160,35 @@ impl Asset {
                 .into();
         }
 
-        if bleed && let AssetType::Image(_) = self.ty {
+        if bleed {
+            self.bleed_alpha()?;
+        }
+
+        Ok(())
+    }
+
+    /// Alpha bleeds an image asset, which then is a PNG. Anything else, and
+    /// an image with no alpha channel, is left as it is.
+    pub fn bleed_alpha(&mut self) -> anyhow::Result<()> {
+        if let AssetType::Image(_) = self.ty {
             let mut image: DynamicImage = image::load_from_memory(&self.data)?;
+            if !image.color().has_alpha() {
+                return Ok(());
+            }
             alpha_bleed(&mut image);
 
             let mut writer = Cursor::new(Vec::new());
             image.write_to(&mut writer, image::ImageFormat::Png)?;
             self.data = writer.into_inner().into();
+            self.ty = AssetType::Image(ImageType::Png);
+            self.ext = "png".to_string();
         }
 
         Ok(())
     }
 
     /// Whether the asset is an FBX that isn't an animation, which `sync local`
-    /// and `sync cloud` build a model from.
+    /// and `sync cloud` read an instance tree from.
     pub fn is_fbx_model(&self) -> bool {
         matches!(self.ty, AssetType::Model(ModelType::Fbx))
     }
@@ -319,5 +357,73 @@ impl From<WebAsset> for AssetRef {
 impl From<&LockfileEntry> for AssetRef {
     fn from(value: &LockfileEntry) -> Self {
         AssetRef::Cloud(value.asset_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_files_beside_an_fbx_are_in_its_hash() {
+        let fbx = include_bytes!("../tests/assets/fbx/rigged_watch.fbx");
+        let asset = || Asset::new("models/watch.fbx".into(), Bytes::from_static(fbx)).unwrap();
+
+        let mut alone = asset();
+        let hash = alone.hash;
+        alone.set_beside(BTreeMap::new());
+        assert_eq!(alone.hash, hash);
+
+        let mut with_image = asset();
+        with_image.set_beside(BTreeMap::from([("a.png".to_string(), b"one".to_vec())]));
+        assert_ne!(with_image.hash, hash);
+
+        let mut with_other = asset();
+        with_other.set_beside(BTreeMap::from([("a.png".to_string(), b"two".to_vec())]));
+        assert_ne!(with_other.hash, with_image.hash);
+    }
+
+    fn encoded(format: image::ImageFormat, alpha: u8) -> Vec<u8> {
+        let image = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            2,
+            2,
+            image::Rgba([9, 8, 7, alpha]),
+        ));
+        let image = if format == image::ImageFormat::Jpeg {
+            image::DynamicImage::ImageRgb8(image.to_rgb8())
+        } else {
+            image
+        };
+        let mut bytes = Cursor::new(Vec::new());
+        image.write_to(&mut bytes, format).unwrap();
+        bytes.into_inner()
+    }
+
+    #[test]
+    fn bleeding_an_image_with_alpha_makes_it_a_png() {
+        let mut asset = Asset::new(
+            "images/icon.bmp".into(),
+            Bytes::from(encoded(image::ImageFormat::Bmp, 0)),
+        )
+        .unwrap();
+        let hash = asset.hash;
+        asset.bleed_alpha().unwrap();
+        assert!(matches!(asset.ty, AssetType::Image(ImageType::Png)));
+        assert_eq!(asset.ext, "png");
+        assert_eq!(asset.hash, hash);
+        assert_eq!(
+            image::guess_format(&asset.data).unwrap(),
+            image::ImageFormat::Png
+        );
+    }
+
+    #[test]
+    fn an_image_without_alpha_is_not_bled() {
+        let jpeg = encoded(image::ImageFormat::Jpeg, 255);
+        let mut asset = Asset::new("images/photo.jpg".into(), Bytes::from(jpeg.clone())).unwrap();
+        asset.bleed_alpha().unwrap();
+        assert!(matches!(asset.ty, AssetType::Image(ImageType::Jpg)));
+        assert_eq!(asset.ext, "jpg");
+        assert_eq!(asset.data, jpeg);
     }
 }

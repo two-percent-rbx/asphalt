@@ -1,3 +1,6 @@
+//! Shared by the test crates, each of which uses only some of it.
+#![allow(dead_code)]
+
 use assert_cmd::cargo::cargo_bin_cmd;
 use assert_fs::{TempDir, fixture::ChildPath, prelude::*};
 use std::{fs, path::Path};

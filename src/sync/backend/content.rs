@@ -115,6 +115,13 @@ impl ContentFolder {
         })
     }
 
+    /// The project's folders that were written to.
+    pub async fn written(&self) -> Vec<PathBuf> {
+        let targets = self.targets.lock().await;
+        let claimed = targets.iter().filter(|target| target.claimed.is_some());
+        claimed.map(|target| target.path.clone()).collect()
+    }
+
     /// Deletes the files each manifest lists that aren't in `expected`. A
     /// folder without a manifest has nothing of Asphalt's.
     pub async fn clean(
@@ -160,8 +167,9 @@ impl Target {
 /// since.
 pub struct Installs {
     content_paths: Vec<PathBuf>,
-    /// The project's folders that the sync left in them
-    written: Vec<PathBuf>,
+    /// The project's folders that the sync wrote in them. One that's gone since,
+    /// even before the sync ended, was in a Studio an update replaced in place.
+    pub written: Vec<PathBuf>,
 }
 
 impl Installs {
@@ -171,18 +179,6 @@ impl Installs {
             content_paths: content_paths().unwrap_or_default(),
             written: Vec::new(),
         }
-    }
-
-    /// Notes the folders the sync wrote, as an update that replaces Studio in
-    /// place deletes them.
-    pub fn note_written(&mut self, project_dir: &Path) {
-        let name = folder_name(project_dir);
-        self.written = self
-            .content_paths
-            .iter()
-            .map(|content_path| content_path.join(&name))
-            .filter(|path| path.is_dir())
-            .collect();
     }
 
     /// Whether another sync would write to a folder this one didn't.

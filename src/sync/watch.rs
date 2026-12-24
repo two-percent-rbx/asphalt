@@ -46,10 +46,9 @@ pub async fn watch(args: SyncArgs, mp: MultiProgress) -> anyhow::Result<()> {
         );
 
         let mut installs = Installs::find();
-        if let Err(err) = super::sync_once(args.clone(), mp.clone()).await {
+        if let Err(err) = super::sync_once(args.clone(), mp.clone(), &mut installs.written).await {
             error!("{err:?}");
         }
-        installs.note_written(&args.project);
         info!("Watching for changes");
 
         loop {
@@ -146,9 +145,38 @@ fn is_watched(project_dir: &Path, config: Option<&Config>, path: &Path) -> bool 
         return true;
     }
     config.is_some_and(|config| {
-        config
-            .inputs
-            .values()
-            .any(|input| input.include.is_match(rel_path))
+        config.inputs.values().any(|input| {
+            input.include.is_match(rel_path)
+                || is_image_under(&input.include.get_prefix(), rel_path)
+        })
     })
+}
+
+/// Whether `rel_path` is an image in the folder `prefix`, which an FBX model
+/// there may read as a file beside it, though the input doesn't match it.
+fn is_image_under(prefix: &Path, rel_path: &Path) -> bool {
+    rel_path.starts_with(prefix)
+        && rel_path.extension().is_some_and(|ext| {
+            ["png", "jpg", "jpeg", "tga", "bmp"]
+                .iter()
+                .any(|image| ext.eq_ignore_ascii_case(image))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_image_under;
+    use std::path::Path;
+
+    #[test]
+    fn an_image_in_an_input_s_folder_is_watched() {
+        let prefix = Path::new("assets/models");
+        assert!(is_image_under(prefix, Path::new("assets/models/gear.png")));
+        assert!(is_image_under(
+            prefix,
+            Path::new("assets/models/gear.fbm/Sign.TextureContent.PNG")
+        ));
+        assert!(!is_image_under(prefix, Path::new("assets/models/gear.txt")));
+        assert!(!is_image_under(prefix, Path::new("assets/images/gear.png")));
+    }
 }
