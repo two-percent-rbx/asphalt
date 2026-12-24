@@ -156,6 +156,7 @@ dependencies = [
  "clap-verbosity-flag",
  "dotenvy",
  "env_logger",
+ "flate2",
  "fs-err",
  "globset",
  "image",

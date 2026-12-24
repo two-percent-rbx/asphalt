@@ -53,6 +53,7 @@ pub fn is_supported_extension(ext: &OsStr) -> bool {
     SUPPORTED_EXTENSIONS.iter().any(|(e, _)| *e == ext)
 }
 
+#[derive(Clone)]
 pub struct Asset {
     /// Relative to Input prefix
     pub path: RelativePathBuf,

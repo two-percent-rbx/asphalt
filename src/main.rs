@@ -14,6 +14,7 @@ use crate::config::Config;
 mod asset;
 mod cli;
 mod config;
+mod fbx;
 mod glob;
 mod hash;
 mod lockfile;
@@ -21,6 +22,7 @@ mod migrate_lockfile;
 mod model;
 mod sync;
 mod upload;
+mod upright;
 mod util;
 mod web_api;
 

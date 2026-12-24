@@ -1,10 +1,11 @@
 //! Rigged models that rbx-fbx builds from FBX files, and the meshes Roblox
 //! made of the same FBX when it was uploaded.
 
+use crate::upright;
 use anyhow::{Context, bail};
 use rbx_dom_weak::{
     WeakDom,
-    types::{CFrame, Matrix3, Ref, Variant},
+    types::{Ref, Variant},
 };
 use rbx_fbx::Model;
 use serde::{Deserialize, Serialize};
@@ -26,6 +27,66 @@ pub type RobloxParts = BTreeMap<String, RobloxPart>;
 /// Builds the model of an FBX, named `name`.
 pub fn build(fbx: &[u8], name: &str) -> anyhow::Result<Model> {
     Ok(rbx_fbx::fbx_to_model(fbx, name)?)
+}
+
+/// The bytes to upload for an FBX that `model` was built from, whose meshes
+/// Roblox makes in the axes of the model's parts.
+pub fn upload_data(fbx: &[u8], model: &Model) -> anyhow::Result<Vec<u8>> {
+    let parts = model.parts().iter().map(|part| part.name.as_str());
+    upright::rewrite(fbx, &parts.collect())
+}
+
+/// The smallest a part is on each axis, which a mesh may be flatter than.
+const MIN_PART_SIZE: f32 = 0.001;
+/// How far a mesh's side may be from its part's, against the part's longest.
+/// Roblox's are the same but for rounding.
+const SIZE_TOLERANCE: f32 = 0.002;
+
+/// The names of the model's parts that aren't the shape of the mesh Roblox
+/// made for them, as when it lies on other axes: each mesh has to be its
+/// part's size times a factor that's the same for the whole model. A part
+/// Roblox has no mesh for isn't one.
+pub fn misshapen_parts<'a>(model: &'a Model, parts: &RobloxParts) -> Vec<&'a str> {
+    let longest = |size: [f32; 3]| size.into_iter().fold(0.0, f32::max);
+    let sizes: Vec<_> = model
+        .parts()
+        .iter()
+        .filter_map(|part| Some((part, parts.get(&part.name)?.initial_size)))
+        .collect();
+    // The longest sides match whichever axes they're on, so one wrong mesh
+    // doesn't put the factor off.
+    let mut factors: Vec<f32> = sizes
+        .iter()
+        .map(|(part, initial_size)| longest(*initial_size) / longest(part.size))
+        .collect();
+    factors.sort_by(f32::total_cmp);
+    let factor = factors.get(factors.len() / 2).copied().unwrap_or_default();
+
+    sizes
+        .into_iter()
+        .filter(|(part, initial_size)| {
+            let tolerance = longest(part.size) * SIZE_TOLERANCE;
+            let fits = |axis: usize| {
+                let (own, roblox) = (part.size[axis], initial_size[axis] / factor);
+                let is_flat = own <= MIN_PART_SIZE && (0.0..=own).contains(&roblox);
+                is_flat || (roblox - own).abs() <= tolerance
+            };
+            !(factor > 0.0 && (0..3).all(fits))
+        })
+        .map(|(part, _)| part.name.as_str())
+        .collect()
+}
+
+/// Fails if a mesh Roblox made isn't the shape of its part.
+pub fn check_shapes(model: &Model, parts: &RobloxParts) -> anyhow::Result<()> {
+    let misshapen = misshapen_parts(model, parts);
+    if !misshapen.is_empty() {
+        bail!(
+            "Roblox's meshes aren't the shape of their parts, so they'd show turned or squashed: {}",
+            misshapen.join(", ")
+        );
+    }
+    Ok(())
 }
 
 /// Whether `parts` has a part for each of the model's.
@@ -50,17 +111,9 @@ pub fn apply_roblox_parts(model: &mut Model, parts: &RobloxParts) -> anyhow::Res
     Ok(())
 }
 
-/// The parts of Roblox's model that match the model's, and the names of those
-/// turned where the model's aren't, or the reverse.
-#[derive(Debug)]
-pub struct Matched {
-    pub parts: RobloxParts,
-    pub turned: Vec<String>,
-}
-
 /// Finds Roblox's MeshPart for each of the model's parts, by name, in what
 /// Roblox made of the uploaded FBX.
-pub fn match_roblox_parts(model: &Model, roblox: &WeakDom) -> anyhow::Result<Matched> {
+pub fn match_roblox_parts(model: &Model, roblox: &WeakDom) -> anyhow::Result<RobloxParts> {
     let mut by_name = HashMap::<&str, Vec<Ref>>::new();
     for instance in roblox.descendants() {
         if instance.class == "MeshPart" {
@@ -72,7 +125,6 @@ pub fn match_roblox_parts(model: &Model, roblox: &WeakDom) -> anyhow::Result<Mat
     }
 
     let mut parts = RobloxParts::new();
-    let mut turned = Vec::new();
     let mut missing = Vec::new();
 
     for part in model.parts() {
@@ -97,14 +149,6 @@ pub fn match_roblox_parts(model: &Model, roblox: &WeakDom) -> anyhow::Result<Mat
             bail!("Roblox's part {} has no InitialSize", part.name);
         };
 
-        let own = model
-            .dom()
-            .get_by_ref(part.referent)
-            .context("Failed to get the model's part")?;
-        if is_turned(&own.properties) != is_turned(&roblox_part.properties) {
-            turned.push(part.name.clone());
-        }
-
         parts.insert(
             part.name.clone(),
             RobloxPart {
@@ -121,7 +165,7 @@ pub fn match_roblox_parts(model: &Model, roblox: &WeakDom) -> anyhow::Result<Mat
         );
     }
 
-    Ok(Matched { parts, turned })
+    Ok(parts)
 }
 
 /// Reads a model file Roblox serves, binary or XML.
@@ -154,28 +198,6 @@ fn mesh_id(properties: &Properties) -> Option<String> {
     content.or(id).filter(|id| !id.is_empty())
 }
 
-fn is_turned(properties: &Properties) -> bool {
-    match properties.get(&"CFrame".into()) {
-        Some(Variant::CFrame(cframe)) => is_turned_cframe(cframe),
-        _ => false,
-    }
-}
-
-fn is_turned_cframe(cframe: &CFrame) -> bool {
-    let rows = [
-        cframe.orientation.x,
-        cframe.orientation.y,
-        cframe.orientation.z,
-    ];
-    let identity = Matrix3::identity();
-    let identity = [identity.x, identity.y, identity.z];
-    rows.iter().zip(identity).any(|(row, expected)| {
-        (row.x - expected.x).abs() > 1e-3
-            || (row.y - expected.y).abs() > 1e-3
-            || (row.z - expected.z).abs() > 1e-3
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -184,44 +206,25 @@ mod tests {
         types::{Content, Vector3},
     };
 
+    const WATCH: &[u8] = include_bytes!("../tests/assets/fbx/rigged_watch.fbx");
+
     fn watch() -> Model {
-        build(
-            include_bytes!("../tests/assets/fbx/rigged_watch.fbx"),
-            "watch",
-        )
-        .unwrap()
+        build(WATCH, "watch").unwrap()
     }
 
-    fn part_cframe(model: &Model, name: &str) -> CFrame {
-        let part = model.parts().iter().find(|part| part.name == name).unwrap();
-        let instance = model.dom().get_by_ref(part.referent).unwrap();
-        match instance.properties.get(&"CFrame".into()) {
-            Some(Variant::CFrame(cframe)) => *cframe,
-            _ => panic!("{name} has no CFrame"),
-        }
-    }
-
-    /// A model as Roblox's import makes one: its parts named after the FBX's
-    /// meshes, each with an uploaded mesh and its size in centimetres.
-    fn roblox_model(model: &Model, turned: Option<&str>) -> WeakDom {
+    /// The watch as Roblox's import makes it of the bytes `uploaded`: its
+    /// parts named after the FBX's meshes, each with a mesh of the geometry
+    /// turned half a turn about Z, in centimetres. rbx-fbx's mesh has the
+    /// geometry's Y and Z swapped.
+    fn roblox_model(uploaded: &[u8]) -> WeakDom {
         let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
         let root = dom.insert(
             dom.root_ref(),
             InstanceBuilder::new("Model").with_name("watch"),
         );
+        let model = build(uploaded, "watch").unwrap();
         for (index, part) in model.parts().iter().enumerate() {
-            let mut cframe = part_cframe(model, &part.name);
-            if turned == Some(part.name.as_str()) {
-                cframe.orientation = if is_turned_cframe(&cframe) {
-                    Matrix3::identity()
-                } else {
-                    Matrix3::new(
-                        Vector3::new(0.0, -1.0, 0.0),
-                        Vector3::new(1.0, 0.0, 0.0),
-                        Vector3::new(0.0, 0.0, 1.0),
-                    )
-                };
-            }
+            let [x, y, z] = part.size.map(|value| value * 100.0);
             dom.insert(
                 root,
                 InstanceBuilder::new("MeshPart")
@@ -230,29 +233,26 @@ mod tests {
                         "MeshContent",
                         Content::from_uri(format!("rbxassetid://{}", 1000 + index)),
                     )
-                    .with_property(
-                        "InitialSize",
-                        Vector3::new(
-                            part.size[0] * 100.0,
-                            part.size[1] * 100.0,
-                            part.size[2] * 100.0,
-                        ),
-                    )
-                    .with_property("CFrame", cframe),
+                    .with_property("InitialSize", Vector3::new(x, z, y)),
             );
         }
         dom
+    }
+
+    /// What Roblox makes of the watch as Asphalt uploads it.
+    fn uploaded_model(model: &Model) -> WeakDom {
+        roblox_model(&upload_data(WATCH, model).unwrap())
     }
 
     #[test]
     fn matches_roblox_parts_by_name() {
         let mut model = watch();
         assert!(!model.parts().is_empty());
-        let matched = match_roblox_parts(&model, &roblox_model(&model, None)).unwrap();
-        assert!(matched.turned.is_empty(), "{:?}", matched.turned);
-        assert!(has_every_part(&model, &matched.parts));
+        let parts = match_roblox_parts(&model, &uploaded_model(&model)).unwrap();
+        assert!(has_every_part(&model, &parts));
+        check_shapes(&model, &parts).unwrap();
 
-        apply_roblox_parts(&mut model, &matched.parts).unwrap();
+        apply_roblox_parts(&mut model, &parts).unwrap();
         for (index, part) in model.parts().iter().enumerate() {
             let instance = model.dom().get_by_ref(part.referent).unwrap();
             let Some(Variant::Content(content)) = instance.properties.get(&"MeshContent".into())
@@ -267,21 +267,46 @@ mod tests {
             else {
                 panic!("{} has no InitialSize", part.name);
             };
-            assert_eq!(
-                [size.x, size.y, size.z],
-                [
-                    part.size[0] * 100.0,
-                    part.size[1] * 100.0,
-                    part.size[2] * 100.0
-                ]
-            );
+            for (initial, own) in [size.x, size.y, size.z].into_iter().zip(part.size) {
+                assert!((initial - own * 100.0).abs() < 1e-3, "{}", part.name);
+            }
         }
+    }
+
+    #[test]
+    fn meshes_on_other_axes_are_misshapen() {
+        let model = watch();
+        let swapped = match_roblox_parts(&model, &roblox_model(WATCH)).unwrap();
+        let err = check_shapes(&model, &swapped).unwrap_err().to_string();
+        assert!(err.contains("WristDeviceStrap"), "{err}");
+
+        let mut parts = match_roblox_parts(&model, &uploaded_model(&model)).unwrap();
+        let name = "WristDeviceStrap";
+        parts.insert(name.to_string(), swapped[name].clone());
+        assert_eq!(misshapen_parts(&model, &parts), [name]);
+    }
+
+    #[test]
+    fn a_mesh_of_another_scale_is_misshapen() {
+        let model = watch();
+        let mut parts = match_roblox_parts(&model, &uploaded_model(&model)).unwrap();
+        for part in parts.values_mut() {
+            part.initial_size = part.initial_size.map(|value| value * 0.01);
+        }
+        check_shapes(&model, &parts).unwrap();
+
+        let name = model.parts()[0].name.as_str();
+        let part = parts.get_mut(name).unwrap();
+        part.initial_size = part.initial_size.map(|value| value * 1.1);
+        assert_eq!(misshapen_parts(&model, &parts), [name]);
+        parts.get_mut(name).unwrap().initial_size = [f32::NAN; 3];
+        assert_eq!(misshapen_parts(&model, &parts), [name]);
     }
 
     #[test]
     fn reads_a_mesh_id_property() {
         let model = watch();
-        let mut roblox = roblox_model(&model, None);
+        let mut roblox = uploaded_model(&model);
         let referents: Vec<Ref> = roblox
             .descendants()
             .filter(|instance| instance.class == "MeshPart")
@@ -294,27 +319,14 @@ mod tests {
                 .properties
                 .insert("MeshId".into(), Variant::ContentId("rbxassetid://7".into()));
         }
-        let matched = match_roblox_parts(&model, &roblox).unwrap();
-        assert!(
-            matched
-                .parts
-                .values()
-                .all(|part| part.mesh_id == "rbxassetid://7")
-        );
-    }
-
-    #[test]
-    fn warns_of_a_part_turned_by_the_import() {
-        let model = watch();
-        let name = model.parts()[0].name.clone();
-        let matched = match_roblox_parts(&model, &roblox_model(&model, Some(&name))).unwrap();
-        assert_eq!(matched.turned, vec![name]);
+        let parts = match_roblox_parts(&model, &roblox).unwrap();
+        assert!(parts.values().all(|part| part.mesh_id == "rbxassetid://7"));
     }
 
     #[test]
     fn refuses_a_roblox_model_without_a_part() {
         let model = watch();
-        let mut roblox = roblox_model(&model, None);
+        let mut roblox = uploaded_model(&model);
         let name = model.parts()[0].name.clone();
         let referent = roblox
             .descendants()
@@ -329,9 +341,7 @@ mod tests {
     #[test]
     fn has_every_part_needs_each_name() {
         let model = watch();
-        let mut parts = match_roblox_parts(&model, &roblox_model(&model, None))
-            .unwrap()
-            .parts;
+        let mut parts = match_roblox_parts(&model, &uploaded_model(&model)).unwrap();
         parts.remove(&model.parts()[0].name);
         assert!(!has_every_part(&model, &parts));
         assert!(apply_roblox_parts(&mut watch(), &parts).is_err());
