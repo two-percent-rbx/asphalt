@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 mod check;
 mod skinned;
 
-pub use check::check_uploaded_skin;
+pub use check::{check_skin, check_uploaded_skin};
 
 type Vec3 = [f64; 3];
 /// By rows, for column vectors.

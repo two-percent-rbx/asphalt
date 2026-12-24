@@ -1,6 +1,7 @@
 use super::{
     Params,
     local::{InstanceFolders, build_model},
+    stand_in::StandIn,
 };
 use crate::{
     asset::{Asset, AssetRef},
@@ -13,12 +14,8 @@ use crate::{
 use anyhow::{Context, bail};
 use bytes::Bytes;
 use log::{debug, info, warn};
-use rbx_dom_weak::{
-    InstanceBuilder, WeakDom,
-    types::{Content, Variant, Vector3},
-};
 use relative_path::RelativePathBuf;
-use std::{collections::HashMap, env, fmt, hash::Hash as StdHash, sync::Arc};
+use std::{collections::HashMap, fmt, hash::Hash as StdHash, sync::Arc};
 use tokio::sync::{Mutex, OnceCell};
 
 /// Uploads each asset. An FBX model is read with rbx-fbx: one whose files
@@ -236,6 +233,12 @@ impl Cloud {
         let upload = if meshes.is_empty() || lockfile_entry.is_some() {
             None
         } else {
+            for mesh in meshes.iter().filter(|mesh| model::has_face(&tree, mesh)) {
+                warn!(
+                    "{}: the new mesh of {} has a face's poses, which the mesh Roblox makes of the FBX may not have",
+                    asset.path, mesh.name
+                );
+            }
             let mut asset = asset.clone();
             asset.data = model::upload_data(&asset.data, &tree, &meshes)
                 .map_err(refuse)?
@@ -385,20 +388,19 @@ impl Cloud {
                         "Downloading what Roblox made of {} ({asset_id})",
                         asset.path
                     );
-                    let data = if let Ok(test) = env::var("ASPHALT_TEST") {
-                        // "sideways" is a Roblox that the rewrite doesn't suit.
-                        match uploaded {
-                            _ if test == "sideways" => stand_in_roblox_model(asset, &asset.data)?,
-                            Some(uploaded) => stand_in_roblox_model(asset, uploaded)?,
-                            None => {
-                                let uploaded = model::upload_data(&asset.data, &tree, meshes)?;
-                                stand_in_roblox_model(asset, &uploaded)?
-                            }
-                        }
-                    } else {
-                        self.client.download(asset_id).await?
+                    let stand_in = StandIn::new(asset, &tree, meshes, uploaded)?;
+                    let data = match &stand_in {
+                        Some(stand_in) => stand_in.model.clone(),
+                        None => self.client.download(asset_id).await?,
                     };
-                    model::match_roblox_parts(meshes, &model::read_roblox_model(&data)?)
+                    let parts =
+                        model::match_roblox_parts(meshes, &model::read_roblox_model(&data)?)?;
+                    // Misshapen ones are kept in the lockfile, and refused below.
+                    if model::check_shapes(meshes, &parts).is_ok() {
+                        self.check_skins(asset, &tree, meshes, &parts, stand_in.as_ref())
+                            .await?;
+                    }
+                    anyhow::Ok(parts)
                 })
                 .await?;
             lockfile_entry.parts = parts.clone();
@@ -412,43 +414,32 @@ impl Cloud {
             .write_model(input_name, &asset.path, &tree, Vec::new())
             .await
     }
-}
 
-/// Stands in for Roblox's model of the FBX uploaded as `uploaded` in tests, by
-/// what was measured of its import: a MeshPart for each mesh, named after its
-/// node, whose mesh is the file's geometry turned half a turn about its Y, in
-/// centimetres. Only its size shows in the model: rbx-fbx's with the
-/// geometry's Y and Z swapped.
-fn stand_in_roblox_model(asset: &Asset, uploaded: &[u8]) -> anyhow::Result<Bytes> {
-    let tree = model::build(uploaded, &asset.beside, "model")?;
-    let mut roblox = WeakDom::new(InstanceBuilder::new("DataModel"));
-    let root = roblox.insert(roblox.root_ref(), InstanceBuilder::new("Model"));
-    for file in tree.files() {
-        if model::extension(file) != "mesh" {
-            continue;
-        }
-        let part = tree
-            .dom()
-            .get_by_ref(file.instance)
-            .context("Failed to get a part")?;
-        let mut stand_in = InstanceBuilder::new("MeshPart")
-            .with_name(file.node.as_str())
-            .with_property(
-                "MeshContent",
-                Content::from_uri(format!(
-                    "rbxassetid://{}",
-                    Hash::new_from_bytes(&file.bytes).as_u64()
-                )),
+    /// Downloads the mesh Roblox made of each skinned mesh, and fails if one
+    /// isn't as rbx-fbx made it. What Roblox makes of a skin wasn't measured,
+    /// and its model tells nothing of where a mesh's bones are bound.
+    async fn check_skins(
+        &self,
+        asset: &Asset,
+        tree: &rbx_fbx::Tree,
+        meshes: &[model::NewMesh],
+        parts: &model::RobloxParts,
+        stand_in: Option<&StandIn>,
+    ) -> anyhow::Result<()> {
+        for mesh in meshes.iter().filter(|mesh| mesh.is_skinned) {
+            let id = model::asset_id(&parts[&mesh.name].mesh_id)?;
+            info!(
+                "Downloading Roblox's mesh of {} in {} ({id}) to check its skin",
+                mesh.name, asset.path
             );
-        if let Some(Variant::Vector3(size)) = part.properties.get(&"Size".into()) {
-            stand_in = stand_in.with_property(
-                "InitialSize",
-                Vector3::new(size.x * 100.0, size.z * 100.0, size.y * 100.0),
-            );
+            let roblox = match stand_in {
+                Some(stand_in) => stand_in.meshes[&id].clone(),
+                None => self.client.download(id).await.with_context(|| {
+                    format!("Failed to download Roblox's mesh of {}", mesh.name)
+                })?,
+            };
+            model::check_skin(tree, mesh, &roblox)?;
         }
-        roblox.insert(root, stand_in);
+        Ok(())
     }
-    let mut data = Vec::new();
-    rbx_binary::to_writer(&mut data, &roblox, &[root])?;
-    Ok(data.into())
 }

@@ -65,6 +65,15 @@ pub fn check_uploaded_skin(
     })
 }
 
+/// Fails if `roblox`, the file of the mesh Roblox made of the skinned mesh
+/// `own`, isn't the same mesh, but for a scale. Both are of a part of the Size
+/// `size`.
+pub fn check_skin(own: &[u8], roblox: &[u8], size: [f32; 3]) -> anyhow::Result<()> {
+    let own = read_mesh(own, size).context("Failed to read rbx-fbx's mesh")?;
+    let roblox = read_mesh(roblox, size).context("Failed to read Roblox's mesh")?;
+    compare(&own, &roblox, is_same)
+}
+
 fn is_same(own: &Weights, other: &Weights) -> bool {
     own.keys().chain(other.keys()).all(|bone| {
         let [own, other] = [own, other].map(|weights| weights.get(bone).unwrap_or(&0.0));

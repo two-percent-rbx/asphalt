@@ -318,6 +318,34 @@ pub fn upload_data(fbx: &[u8], tree: &Tree, meshes: &[NewMesh]) -> anyhow::Resul
     Ok(data)
 }
 
+/// Whether a new mesh has a face's poses, which Roblox's mesh of the uploaded
+/// FBX may not.
+pub fn has_face(tree: &Tree, mesh: &NewMesh) -> bool {
+    // rbx-fbx writes a new mesh as 5.00 only for its FACS data.
+    tree.files()[mesh.file].bytes.starts_with(b"version 5.")
+}
+
+/// Fails if `roblox`, the file of the mesh Roblox made of a new skinned mesh,
+/// isn't that mesh.
+pub fn check_skin(tree: &Tree, mesh: &NewMesh, roblox: &[u8]) -> anyhow::Result<()> {
+    let own = &tree.files()[mesh.file].bytes;
+    upright::check_skin(own, roblox, mesh.size).with_context(|| {
+        format!(
+            "Roblox's mesh of the skinned mesh {} isn't known to be the one rbx-fbx made, so it could show bent. It isn't uploaded again until the FBX changes or its entry is deleted from the lockfile",
+            mesh.name
+        )
+    })
+}
+
+/// The id in a mesh's URI, such as `rbxassetid://123`.
+pub fn asset_id(uri: &str) -> anyhow::Result<u64> {
+    let digits = uri.rsplit(|char: char| !char.is_ascii_digit()).next();
+    digits
+        .unwrap_or_default()
+        .parse()
+        .with_context(|| format!("Roblox's mesh {uri} has no id"))
+}
+
 /// The smallest a part is on each axis, which a mesh may be flatter than.
 const MIN_PART_SIZE: f32 = 0.001;
 /// How far a mesh's side may be from its part's, against the part's longest.
