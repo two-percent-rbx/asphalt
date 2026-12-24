@@ -57,13 +57,7 @@ pub fn build(fbx: &[u8], beside: &BTreeMap<String, Vec<u8>>, name: &str) -> anyh
 /// `<stem>.fbm` folder Blender copies images into. None for a name that isn't
 /// a plain path under the FBX's folder, or a file in neither place.
 pub fn beside_path(fbx_path: &Path, name: &str) -> Option<PathBuf> {
-    let relative = Path::new(name);
-    let is_plain = relative
-        .components()
-        .all(|component| matches!(component, Component::Normal(_)));
-    if !is_plain || name.is_empty() {
-        return None;
-    }
+    let relative = plain_path(name)?;
     let folder = fbx_path.parent().unwrap_or(Path::new(""));
     let beside = folder.join(relative);
     if beside.is_file() {
@@ -72,6 +66,20 @@ pub fn beside_path(fbx_path: &Path, name: &str) -> Option<PathBuf> {
     let stem = fbx_path.file_stem()?.to_string_lossy();
     let copied = folder.join(format!("{stem}.fbm")).join(relative);
     copied.is_file().then_some(copied)
+}
+
+/// The path of a file an FBX names, if it stays under the folder it's joined
+/// to. A Windows path out of it is refused on every system, where elsewhere
+/// it's a plain file name, as the FBX may have been written on another.
+fn plain_path(name: &str) -> Option<&Path> {
+    let has_drive = matches!(name.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic());
+    let is_windows_path_out =
+        has_drive || name.starts_with('\\') || name.split(['/', '\\']).any(|step| step == "..");
+    let path = Path::new(name);
+    let is_plain = path
+        .components()
+        .all(|component| matches!(component, Component::Normal(_)));
+    (is_plain && !is_windows_path_out && !name.is_empty()).then_some(path)
 }
 
 /// The files an FBX names beside it that are there, by name, as
@@ -911,6 +919,27 @@ mod tests {
         assert_eq!(beside_path(&fbx, "gear.fbm/../a.png"), None);
         let outside = folder.path().join("a.png");
         assert_eq!(beside_path(&fbx, &outside.to_string_lossy()), None);
+    }
+
+    #[test]
+    fn a_file_an_fbx_names_stays_under_its_folder_on_every_system() {
+        for name in ["a.png", "tree.fbm/a.png", "a..b.png"] {
+            assert_eq!(plain_path(name), Some(Path::new(name)));
+        }
+        for name in [
+            "",
+            "../a.png",
+            "tree.fbm/../../a.png",
+            "/etc/passwd",
+            "C:\\Users\\x.png",
+            "C:x.png",
+            "\\x.png",
+            "\\\\server\\x.png",
+            "..\\x.png",
+            "tree.fbm\\..\\..\\x.png",
+        ] {
+            assert_eq!(plain_path(name), None, "{name}");
+        }
     }
 
     #[test]
