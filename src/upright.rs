@@ -105,6 +105,8 @@ struct Model {
     is_mesh: bool,
     parent: Option<usize>,
     geometry: Option<i64>,
+    /// Whether an animation turns or scales it
+    is_animated: bool,
     /// Its rotation and scale in its parent's space
     local: Mat3,
 }
@@ -117,6 +119,8 @@ fn plan(document: &Document, parts: &HashSet<&str>) -> anyhow::Result<Plan> {
     // and as the rewritten one will.
     let mut world = vec![IDENTITY; models.len()];
     let mut placed = vec![IDENTITY; models.len()];
+    // Whether an animation turns or scales each, or what it hangs from.
+    let mut animated = vec![false; models.len()];
 
     for index in parents_first(&models)? {
         let model = &models[index];
@@ -126,6 +130,7 @@ fn plan(document: &Document, parts: &HashSet<&str>) -> anyhow::Result<Plan> {
         });
         world[index] = mul(&above, &model.local);
         placed[index] = mul(&placed_above, &model.local);
+        animated[index] = model.is_animated || model.parent.is_some_and(|parent| animated[parent]);
 
         if let Some(bind) = binds.get(&model.id) {
             let size = bind.iter().flatten().fold(1e-9, |a: f64, b| a.max(b.abs()));
@@ -141,6 +146,12 @@ fn plan(document: &Document, parts: &HashSet<&str>) -> anyhow::Result<Plan> {
             continue;
         };
 
+        // The keys would have Roblox place the mesh other than by its node, and
+        // what it makes of one then wasn't measured.
+        ensure!(
+            !animated[index],
+            "The mesh {name}, or what it hangs from, has an animation that turns or scales it, so it can't be uploaded the right way up; export the FBX without its animation, or add it to fbx_animations if it's a clip"
+        );
         let determinant = determinant(&world[index]);
         ensure!(
             determinant > 0.0,
@@ -194,7 +205,7 @@ fn check_axes(document: &Document) -> anyhow::Result<()> {
         let value = property(settings, name).and_then(|values| values.first()?.as_f64());
         ensure!(
             value.is_none_or(|value| value == measured),
-            "The FBX's axes aren't those of Blender's default export, so its meshes can't be uploaded the right way up; export it with Z forward and Y up"
+            "The FBX's axes aren't those of Blender's default export, so its meshes can't be uploaded the right way up; export it with -Z forward and Y up"
         );
     }
     Ok(())
@@ -283,6 +294,7 @@ fn read_models(document: &Document) -> anyhow::Result<Vec<Model>> {
             is_mesh: text(2) == Some(b"Mesh"),
             parent: None,
             geometry: None,
+            is_animated: false,
             local: rotation.map(|row| [0, 1, 2].map(|col| row[col] * scaling[col])),
         });
     }
@@ -290,16 +302,20 @@ fn read_models(document: &Document) -> anyhow::Result<Vec<Model>> {
     let connections = document.node("Connections");
     for connection in connections.iter().flat_map(|node| node.children_named("C")) {
         let id = |index: usize| connection.props.get(index).and_then(Property::as_i64);
-        let (Some(b"OO"), Some(child), Some(parent)) = (
-            connection.props.first().and_then(Property::as_bytes),
-            id(1),
-            id(2),
-        ) else {
+        let text = |index: usize| connection.props.get(index).and_then(Property::as_bytes);
+        let (Some(kind), Some(child), Some(parent)) = (text(0), id(1), id(2)) else {
             continue;
         };
         let Some(&parent) = index_of.get(&parent) else {
             continue;
         };
+        if kind == b"OP" {
+            // Only an animation's curves are connected to these.
+            models[parent].is_animated |= matches!(text(3), Some(b"Lcl Rotation" | b"Lcl Scaling"));
+        }
+        if kind != b"OO" {
+            continue;
+        }
         if let Some(&child) = index_of.get(&child) {
             models[child].parent = Some(parent);
         } else if geometries.contains(&child) {
@@ -328,10 +344,10 @@ fn read_binds(document: &Document) -> anyhow::Result<HashMap<i64, Mat3>> {
                 bail!("The FBX has a BindPose that can't be read");
             };
             ensure!(matrix.len() == 16, "A BindPose's Matrix isn't 4 by 4");
-            binds.insert(
-                id,
-                [0, 1, 2].map(|row| [0, 1, 2].map(|col| matrix[col * 4 + row])),
-            );
+            // The first of two, as rbx-fbx has it.
+            binds
+                .entry(id)
+                .or_insert([0, 1, 2].map(|row| [0, 1, 2].map(|col| matrix[col * 4 + row])));
         }
     }
     Ok(binds)
@@ -737,10 +753,41 @@ mod tests {
     }
 
     #[test]
+    fn refuses_an_animation_that_turns_a_mesh() {
+        // The watch, with curves on `property` of the node `name`.
+        let animated = |kind: &[u8], name: &str, property: &str| {
+            let mut document = Document::read(WATCH).unwrap();
+            let node = document.node("Objects").unwrap().children_named("Model");
+            let id = node
+                .filter(|node| node.props[2].as_bytes() == Some(kind))
+                .find(|node| {
+                    let text = node.props[1].as_bytes().unwrap();
+                    text.starts_with(format!("{name}\0").as_bytes())
+                })
+                .map(|node| node.props[0].clone())
+                .unwrap();
+            let mut props = vec![Property::string("OP"), id.clone(), id];
+            props.push(Property::string(property));
+            let connections = document.node_mut("Connections").unwrap();
+            connections.children.push(Node::new("C", props));
+            document.write().unwrap()
+        };
+        for data in [
+            animated(b"Mesh", "WristDevicePlate", "Lcl Rotation"),
+            animated(b"Mesh", "WristDevicePlate", "Lcl Scaling"),
+            animated(b"LimbNode", "WristDial", "Lcl Rotation"),
+        ] {
+            let err = rewritten(&data).unwrap_err().to_string();
+            assert!(err.contains("has an animation that turns"), "{err}");
+        }
+        check_upright(&animated(b"Mesh", "WristDevicePlate", "Lcl Translation"));
+    }
+
+    #[test]
     fn a_bind_pose_has_to_be_where_the_nodes_are() {
         // The watch, with its device's mesh in a BindPose turned by `turn`.
-        let bound = |turn: Mat3| {
-            let mut document = Document::read(WATCH).unwrap();
+        let bound_in = |data: &[u8], turn: Mat3| {
+            let mut document = Document::read(data).unwrap();
             let id = mesh_id(&document, "WristDevice");
             let objects = document.node_mut("Objects").unwrap();
             let id = objects
@@ -777,11 +824,19 @@ mod tests {
             objects.children.push(pose);
             document.write().unwrap()
         };
+        let bound = |turn: Mat3| bound_in(WATCH, turn);
         let err = rewritten(&bound(ROBLOX_TURN)).unwrap_err().to_string();
         assert!(err.contains("WristDevice is posed away"), "{err}");
         // It's where its node is, but other meshes need their nodes set.
         let err = rewritten(&bound(IDENTITY)).unwrap_err().to_string();
         assert!(err.contains("in an FBX with a BindPose"), "{err}");
+        // Of two BindPoses the first counts, as in rbx-fbx.
+        let twice = bound_in(&bound(IDENTITY), ROBLOX_TURN);
+        let err = rewritten(&twice).unwrap_err().to_string();
+        assert!(err.contains("in an FBX with a BindPose"), "{err}");
+        let twice = bound_in(&bound(ROBLOX_TURN), IDENTITY);
+        let err = rewritten(&twice).unwrap_err().to_string();
+        assert!(err.contains("WristDevice is posed away"), "{err}");
     }
 
     /// Checks the FBX models in `ASPHALT_UPRIGHT_FILES`, split as in `PATH`:
