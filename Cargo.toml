@@ -1,6 +1,6 @@
 [package]
 name = "asphalt"
-version = "2.1.0-tp.7"
+version = "2.1.0-tp.8"
 edition = "2024"
 description = "Upload and reference Roblox assets in code"
 readme = "README.md"
