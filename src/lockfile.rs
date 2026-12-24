@@ -19,7 +19,7 @@ pub struct Lockfile {
 pub struct LockfileEntry {
     pub asset_id: u64,
     /// For an FBX model, the [`upright::VERSION`] it was rewritten by for its
-    /// upload. An Asphalt before there was one uploaded the file as it was.
+    /// upload. None if the file was uploaded as it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rewrite: Option<u32>,
     /// For an FBX model, what Roblox made of each of its parts, so a sync

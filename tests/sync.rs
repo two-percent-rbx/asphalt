@@ -2364,8 +2364,12 @@ fn verbose_cloud_sync(project: &Project) -> assert_cmd::assert::Assert {
 
 #[test]
 fn cloud_uploads_a_model_of_an_older_asphalt_again() {
-    let edits: [fn(&mut toml::Table); 3] = [
+    let edits: [fn(&mut toml::Table); 4] = [
         make_old,
+        |entry| {
+            make_old(entry);
+            entry.insert("rewrite".into(), 1.into());
+        },
         |entry| {
             make_old(entry);
             make_sideways(entry);
@@ -2404,6 +2408,30 @@ fn cloud_uploads_a_model_of_an_older_asphalt_again() {
             .stderr(contains("Downloading").not());
         assert_eq!(lockfile_entry(&project, &source), good);
     }
+}
+
+#[test]
+fn cloud_downloads_a_current_model_without_parts_and_does_not_upload_it() {
+    let project = Project::new();
+    project.write_config(local_config());
+    let source = project.add_file_at("input/models/watch.fbx", "fbx/rigged_watch.fbx");
+    cloud_sync(&project).success();
+    let good = lockfile_entry(&project, &source);
+    edit_lockfile_entry(&project, &source, |entry| {
+        entry.remove("parts").unwrap();
+    });
+
+    project
+        .run()
+        .args(["sync", "cloud", "--dry-run"])
+        .assert()
+        .success()
+        .stderr(contains("what Roblox made of it would be downloaded"));
+    verbose_cloud_sync(&project)
+        .success()
+        .stderr(contains("Downloading what Roblox made of models/watch.fbx").count(1))
+        .stderr(contains("Uploading").not());
+    assert_eq!(lockfile_entry(&project, &source), good);
 }
 
 #[test]
@@ -2478,7 +2506,7 @@ fn only_a_model_built_from_an_fbx_is_marked_as_rewritten() {
 
     assert_eq!(
         lockfile_entry(&project, &model)["rewrite"].as_integer(),
-        Some(1)
+        Some(2)
     );
     for source in [&clip, &image] {
         let entry = lockfile_entry(&project, source);

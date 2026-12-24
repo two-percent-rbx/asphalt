@@ -2,7 +2,7 @@
 //! of it are the ones rbx-fbx makes.
 //!
 //! Roblox doesn't give a mesh its part's axes, as rbx-fbx does. It keeps the
-//! geometry as the file has it, given half a turn about Z, and puts the node's
+//! geometry as the file has it, given half a turn about its Y, and puts the node's
 //! rotation in the part's CFrame, which Asphalt doesn't use. So each geometry
 //! is turned ahead of that. Placed by its node, the uploaded model is a jumble,
 //! which doesn't matter: only its MeshIds and InitialSizes are used.
@@ -24,11 +24,11 @@ const IDENTITY: Mat3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
 /// How Blender's default export turns a mesh in the file's world.
 const MEASURED_NODE: Mat3 = [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]];
 /// What Roblox does to a geometry under such a node, its own inverse.
-const ROBLOX_TURN: Mat3 = [[-1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0]];
+const ROBLOX_TURN: Mat3 = [[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0]];
 /// What rbx-fbx does to a geometry, its node's rotation aside.
 const RBX_FBX_TURN: Mat3 = [[-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]];
-/// `ROBLOX_TURN * RBX_FBX_TURN`: `(x, y, z)` becomes `(x, -z, y)`.
-const TURN: Mat3 = [[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]];
+/// `ROBLOX_TURN * RBX_FBX_TURN`: `(x, y, z)` becomes `(x, z, -y)`.
+const TURN: Mat3 = [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]];
 /// How far apart the entries of two matrices may be and still be one, for
 /// matrices of about unit scale. Blender's are from float32s.
 const TOLERANCE: f64 = 1e-5;
@@ -58,7 +58,8 @@ const UNMEASURED: [(&str, f64); 9] = [
 
 /// Kept in the lockfile for each model uploaded. Raise it when a change to the
 /// rewrite means that models already uploaded have to be again.
-pub const VERSION: u32 = 1;
+/// 1 turned the meshes half a turn about X from their parts.
+pub const VERSION: u32 = 2;
 
 /// The FBX to upload for `data`, whose meshes named in `parts` are the parts
 /// of rbx-fbx's model. The same input always gives the same bytes.
@@ -105,7 +106,8 @@ struct Model {
     is_mesh: bool,
     parent: Option<usize>,
     geometry: Option<i64>,
-    /// Whether an animation turns or scales it
+    /// Whether an animation turns or scales it. Blender keys both on whatever it
+    /// animates, even one that only moves.
     is_animated: bool,
     /// Its rotation and scale in its parent's space
     local: Mat3,
@@ -146,11 +148,10 @@ fn plan(document: &Document, parts: &HashSet<&str>) -> anyhow::Result<Plan> {
             continue;
         };
 
-        // The keys would have Roblox place the mesh other than by its node, and
-        // what it makes of one then wasn't measured.
+        // What Roblox makes of an animated mesh wasn't measured.
         ensure!(
             !animated[index],
-            "The mesh {name}, or what it hangs from, has an animation that turns or scales it, so it can't be uploaded the right way up; export the FBX without its animation, or add it to fbx_animations if it's a clip"
+            "The mesh {name}, or what it hangs from, has animation, so it can't be uploaded the right way up; export the FBX without animation, or add it to fbx_animations if it's a clip"
         );
         let determinant = determinant(&world[index]);
         ensure!(
@@ -552,7 +553,7 @@ mod tests {
     /// measured rule, and returns how many parts it checked and how far off
     /// the furthest position, in studs, and normal were.
     ///
-    /// Roblox's mesh is the geometry turned half a turn about Z. rbx-fbx's
+    /// Roblox's mesh is the geometry turned half a turn about its Y. rbx-fbx's
     /// mesh of the rewritten file is that geometry by `RBX_FBX_TURN`, which
     /// says what the geometry is, triangles, normals and UVs with it.
     fn check_upright(data: &[u8]) -> (usize, f32, f32) {
@@ -586,7 +587,7 @@ mod tests {
             assert_eq!(own_vertices.len(), vertices.len(), "{}", own.name);
             assert!(own_faces == faces, "{} has other triangles", own.name);
             for (own_vertex, [x, y, z, nx, ny, nz, u, v]) in own_vertices.iter().zip(vertices) {
-                let roblox = [x, -z, y, nx, -nz, ny, u, v];
+                let roblox = [x, z, -y, nx, nz, -ny, u, v];
                 for (index, (a, b)) in own_vertex.iter().zip(roblox).enumerate() {
                     let off = (a - b).abs();
                     match index {
@@ -634,6 +635,72 @@ mod tests {
             euler(&[-90.0, 0.0, 0.0]).map(|row| row.map(f64::round)),
             MEASURED_NODE
         );
+    }
+
+    /// The rule in plain numbers, which none of the code's own turns are in: no
+    /// other half turn, or none, makes the same mesh of this shape.
+    #[test]
+    fn a_vertex_goes_where_it_was_measured_to() {
+        let shape = [
+            [1.0, 2.0, 3.0],
+            [-1.0, -2.0, -3.0],
+            [0.5, 0.25, 2.0],
+            [0.75, -1.0, 1.5],
+            [0.25, 1.75, -0.5],
+            [-0.25, 0.5, 2.5],
+            [0.5, 1.5, 0.75],
+            [-0.5, 1.25, 1.0],
+        ];
+        let name = "WristDeviceGlow";
+        let vertices = |document: &mut Document, new: Option<&[f64]>| {
+            let id = mesh_id(document, name);
+            let models = read_models(document).unwrap();
+            let geometry = models.iter().find(|model| model.id == id).unwrap().geometry;
+            let objects = document.node_mut("Objects").unwrap();
+            let node = objects
+                .children
+                .iter_mut()
+                .find(|node| object_id(node) == geometry)
+                .unwrap();
+            let array = &mut node.child_mut("Vertices").unwrap().props[0];
+            let old = array.numbers().unwrap().unwrap();
+            if let Some(new) = new {
+                assert_eq!(old.len(), new.len(), "{name} isn't a box");
+                array.set_numbers(new).unwrap();
+            }
+            old
+        };
+        let mut document = Document::read(WATCH).unwrap();
+        vertices(&mut document, Some(shape.as_flattened()));
+        let data = document.write().unwrap();
+
+        let uploaded = rewritten(&data).unwrap();
+        let uploaded = vertices(&mut Document::read(&uploaded).unwrap(), None);
+        assert_eq!(uploaded[..3], [1.0, 3.0, -2.0]);
+        let roblox: Vec<[f64; 3]> = uploaded
+            .chunks(3)
+            .map(|vertex| [-vertex[0], vertex[1], -vertex[2]])
+            .collect();
+        assert_eq!(roblox[0], [-1.0, 3.0, 2.0]);
+
+        // The shape's bounds are centred, so rbx-fbx doesn't move it.
+        let own = model::build(&data, "model").unwrap();
+        let part = own.parts().iter().find(|part| part.name == name).unwrap();
+        let (own, _) = mesh(&part.mesh);
+        let is_in = |roblox: &[f64; 3]| {
+            own.iter().any(|vertex| {
+                (0..3).all(|axis| (f64::from(vertex[axis]) - roblox[axis]).abs() < 1e-5)
+            })
+        };
+        assert!(is_in(&[-1.0, 3.0, 2.0]));
+        assert!(roblox.iter().all(is_in));
+        for [x, y, z] in [[1.0, -1.0, -1.0], [-1.0, 1.0, -1.0], [-1.0, -1.0, 1.0]] {
+            assert!(
+                !roblox
+                    .iter()
+                    .all(|r| is_in(&[r[0] * x, r[1] * y, r[2] * z]))
+            );
+        }
     }
 
     #[test]
@@ -778,7 +845,7 @@ mod tests {
             animated(b"LimbNode", "WristDial", "Lcl Rotation"),
         ] {
             let err = rewritten(&data).unwrap_err().to_string();
-            assert!(err.contains("has an animation that turns"), "{err}");
+            assert!(err.contains("has animation, so"), "{err}");
         }
         check_upright(&animated(b"Mesh", "WristDevicePlate", "Lcl Translation"));
     }
@@ -840,13 +907,18 @@ mod tests {
     }
 
     /// Checks the FBX models in `ASPHALT_UPRIGHT_FILES`, split as in `PATH`:
-    /// `cargo test real_files -- --ignored --nocapture`.
+    /// `cargo test real_files -- --ignored --nocapture`. It writes what would
+    /// be uploaded to the folder `ASPHALT_UPRIGHT_OUTPUT`, if that's set.
     #[test]
     #[ignore = "needs files from outside the repository"]
     fn real_files_are_upright() {
         for path in std::env::split_paths(&std::env::var_os("ASPHALT_UPRIGHT_FILES").unwrap()) {
             let data = std::fs::read(&path).unwrap();
             assert!(Document::read(&data).unwrap().write().unwrap() == data);
+            if let Some(output) = std::env::var_os("ASPHALT_UPRIGHT_OUTPUT") {
+                let output = std::path::Path::new(&output).join(path.file_name().unwrap());
+                std::fs::write(output, rewritten(&data).unwrap()).unwrap();
+            }
             let (parts, position, normal) = check_upright(&data);
             println!(
                 "{}: {parts} parts, positions within {position}, normals within {normal}",

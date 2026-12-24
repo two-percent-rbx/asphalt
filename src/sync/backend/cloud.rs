@@ -246,7 +246,8 @@ impl Cloud {
 
 /// Stands in for Roblox's model of the uploaded FBX in tests, by what was
 /// measured of its import: each mesh is the file's geometry turned half a turn
-/// about Z, in centimetres. rbx-fbx's has the geometry's Y and Z swapped.
+/// about its Y, in centimetres. Only its size shows in the model: rbx-fbx's
+/// with the geometry's Y and Z swapped.
 fn stand_in_roblox_model(uploaded: &[u8]) -> anyhow::Result<Bytes> {
     let mut model = model::build(uploaded, "model")?;
     for index in 0..model.parts().len() {

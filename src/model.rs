@@ -214,8 +214,8 @@ mod tests {
 
     /// The watch as Roblox's import makes it of the bytes `uploaded`: its
     /// parts named after the FBX's meshes, each with a mesh of the geometry
-    /// turned half a turn about Z, in centimetres. rbx-fbx's mesh has the
-    /// geometry's Y and Z swapped.
+    /// turned half a turn about its Y, in centimetres. rbx-fbx's mesh has the
+    /// geometry's Y and Z swapped, which is all its size tells of the turns.
     fn roblox_model(uploaded: &[u8]) -> WeakDom {
         let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
         let root = dom.insert(

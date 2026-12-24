@@ -173,8 +173,8 @@ async fn process_entry(
             .get(&state.input_name, &asset.hash)
     };
 
-    // An FBX model an older Asphalt uploaded as it was has its meshes on their
-    // sides, so its entry counts as not uploaded. One that isn't built as a
+    // An FBX model an older Asphalt uploaded has its meshes turned from their
+    // parts, so its entry counts as not uploaded. One that isn't built as a
     // model is still uploaded as it is.
     let is_cloud = matches!(state.params.target, SyncTarget::Cloud { .. });
     let model = if is_cloud && asset.is_fbx_model() {
@@ -206,7 +206,7 @@ async fn process_entry(
             "Dry run: model {} {}",
             asset.path,
             match lockfile_entry {
-                None if is_outdated => "would be uploaded again, as an older Asphalt uploaded it with its meshes on their sides".to_string(),
+                None if is_outdated => "would be uploaded again, as an older Asphalt uploaded it with its meshes turned".to_string(),
                 None => "would be uploaded, and what Roblox makes of it downloaded".to_string(),
                 Some(entry) if entry.parts.is_empty() => format!(
                     "is uploaded as {}, and what Roblox made of it would be downloaded",
